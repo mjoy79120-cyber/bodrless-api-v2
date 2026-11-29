@@ -894,13 +894,19 @@ if (isDestinationSwitch) {
     }
 
     const allRanked = rankPackages(packages, tripParams, travelerProfile);
-    let rankedPackages = allRanked.slice(0, 4);
+    // ── PACKAGE ADVISOR: adapt to what the user asked for (time of day, direct, cheapest, fastest, stars, budget) ──
+    const _advisor = require('./packageAdvisor');
+    tripParams._prefs = _advisor.mergePrefs(tripParams._prefs, _advisor.parsePreferences(prompt));
+    const _hasPrefs = _advisor.hasPrefs(tripParams._prefs);
+    const _adv = _advisor.selectPackages(allRanked, tripParams._prefs, { keepOrder: !_hasPrefs });
+    let rankedPackages = _adv.packages.length ? _adv.packages : allRanked.slice(0, 4);
+    // ── END PACKAGE ADVISOR ──
     if (tripParams.wantsTrain && !rankedPackages.some(p => p.transport?.transportType === 'train')) {
       const trainPkg = allRanked.find(p => p.transport?.transportType === 'train');
       if (trainPkg) rankedPackages[rankedPackages.length - 1] = trainPkg;
     }
 
-    if (scorePackages && context?.phone) {
+    if (scorePackages && context?.phone && !_hasPrefs) {
       try {
         const scored = await scorePackages(rankedPackages, context.phone, supabase, sessionId);
         if (scored.rankedPackages?.length > 0) rankedPackages = scored.rankedPackages;
@@ -925,6 +931,8 @@ if (isDestinationSwitch) {
       const dateLabel = ` — ${depDateFmt}${retDateFmt ? ` to ${retDateFmt}` : ''}`;
       const isFlightOnlySearch = rankedPackages.length > 0 && rankedPackages.every(p => p._flightOnly);
       responseText = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
+      if (_hasPrefs && _adv.intro) responseText += ' ' + _adv.intro;
+      { const _lines = _advisor.describeOptions(rankedPackages); if (_lines) responseText += '\n\n' + _lines; }
 
       if (tripParams._accessibleTransfers?.length > 0) {
         const t = tripParams._accessibleTransfers[0];
@@ -2037,7 +2045,10 @@ if (isDestinationSwitch) {
   }
 
   _buildClarificationResponse({ sessionId, prompt, question, tripParams, intent, conversationHistory, awaitingClarification }) {
-    const taggedParams = { ...tripParams, _awaitingClarification: awaitingClarification, _pendingProductScope: intent?.productScope || null };
+    // CLARIFY PATCH: keep what the user asked for ("evening", "cheapest", "direct"...) while we ask our question
+    let _keptPrefs = tripParams && tripParams._prefs;
+    try { const _adv = require('./packageAdvisor'); _keptPrefs = _adv.mergePrefs(_keptPrefs, _adv.parsePreferences(prompt)); } catch (_) {}
+    const taggedParams = { ...tripParams, _awaitingClarification: awaitingClarification, _pendingProductScope: intent?.productScope || null, ...(_keptPrefs && Object.keys(_keptPrefs).length ? { _prefs: _keptPrefs } : {}) };
     return {
       sessionId, text: question, packages: [], needsClarification: true, tripParams: taggedParams, intent,
       conversationHistory: [...conversationHistory, { role: 'user', content: prompt }, { role: 'assistant', content: question, params: taggedParams, packageCount: 0 }].slice(-10),
@@ -2159,7 +2170,13 @@ if (isDestinationSwitch) {
       });
       const freshTripParams = await parsePrompt(prompt, previousParams);
       freshTripParams.agencyId = agencyId;
+      if (previousParams._prefs && !freshTripParams._prefs) freshTripParams._prefs = previousParams._prefs;
       const freshIntent = this._detectIntent(prompt, null);
+      if (previousParams._pendingProductScope && previousParams._pendingProductScope.needsHotel === false &&
+          freshIntent.productScope && freshIntent.productScope.needsHotel &&
+          !/\b(hotels?|stays?|accommodation|packages?|holidays?|trips?)\b/i.test(prompt)) {
+        freshIntent.productScope = previousParams._pendingProductScope;   // SCOPE PATCH
+      }
       return this._continueOrchestration(
         freshTripParams, agencyId, prompt, conversationHistory, sessionId, freshIntent, channel, phone
       );
@@ -2181,9 +2198,20 @@ if (isDestinationSwitch) {
     }
 
     if (marker?.type === 'destination') {
+      // "nairobi to capetown" / "from nairobi to cape town": that's a route, not a place called "Nairobi To Capetown"
+      const _route = /^(?:from\s+)?([a-z][a-z .'-]*?)\s+to\s+([a-z][a-z .'-]*)$/i.exec(answer);
+      if (_route && !/^(go|travel|fly|visit|i'?d|i'?m|i want|i would|want|going|flying)\b/i.test(_route[1].trim())) {
+        const _tp = { ...previousParams };
+        delete _tp._awaitingClarification;
+        _tp.origin = this._titleCase(_route[1].trim());
+        _tp.destination = _route[2].trim();
+        return this._continueOrchestration(_tp, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone);
+      }
+
       if (answer.split(/\s+/).length > 3) {
         const fresh = await parsePrompt(prompt, previousParams);
         fresh.agencyId = agencyId;
+        if (previousParams._prefs && !fresh._prefs) fresh._prefs = previousParams._prefs;
         delete fresh._awaitingClarification;
         if (fresh.destination) {
           return this._continueOrchestration(fresh, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone);
@@ -3055,6 +3083,16 @@ if (Array.isArray(tripParams.trips) && tripParams.trips.length > 0) {
 
   // ── NEW HELPER: derive product scope from prompt ──────────────────────────
   _buildProductScope(lower) {
+    // SCOPE PATCH: a specific ask gets exactly that. Mentioning a hotel or a trip/package keeps the full package.
+    {
+      const _hotelWords     = /\b(hotels?|stays?|lodges?|accommodation|resorts?|rooms?|airbnb|put me in|staying at)\b/i.test(lower);
+      const _packageWords   = /\b(packages?|holidays?|vacations?|getaways?|honeymoon|safari|itinerary|everything|all[- ]inclusive|transfers?)\b|(?<!round[- ])(?<!one[- ]way )\btrips?\b/i.test(lower);
+      const _transportWords = /\b(flights?|fly|flying|airfare|air ?tickets?|plane|bus(?:es)?|coach|train|sgr|madaraka)\b/i.test(lower);
+      if (_transportWords && !_hotelWords && !_packageWords) {
+        return { needsTransport: true, needsHotel: false, needsTransfers: false };
+      }
+    }
+    // END SCOPE PATCH
     const hasHotelInPrompt = /\b(hotel|stay|lodge|put me in|staying at)\b/i.test(lower);
     const flightExclusive  = !hasHotelInPrompt &&
       /\bonly\s+(?:a\s+)?flights?\b|\bflights?\s+only\b|\bjust\s+(?:a\s+)?flights?\b/i.test(lower);
