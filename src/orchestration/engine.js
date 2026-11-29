@@ -1123,8 +1123,11 @@ if (isDestinationSwitch) {
     return transportList.filter(t => {
       const providerName = this._normalize(t.airline || t.provider || '');
       const providerCode = this._normalize(t.airlineCode || '');
-      if (providerName && (providerName.includes(target) || target.includes(providerName))) return true;
-      if (providerCode && (providerCode === target || target.includes(providerCode))) return true;
+      if (providerName && ((target.length >= 3 && providerName.includes(target)) || (providerName.length >= 3 && target.includes(providerName)))) return true;   // PROVIDER PATCH: 2-letter queries match codes, not names
+      // PROVIDER PATCH: "jambo jet" should match "Jambojet" (spacing differs between users and suppliers)
+      { const _c = (s) => String(s).replace(/ /g, '');
+        if (providerName && _c(target).length >= 4 && _c(providerName).length >= 4 && (_c(providerName).includes(_c(target)) || _c(target).includes(_c(providerName)))) return true; }
+      if (providerCode && (providerCode === target || targetTokens.includes(providerCode))) return true;   // PROVIDER PATCH
       const providerTokens = providerName.split(' ').filter(Boolean);
       if (targetTokens.length > 0 && providerTokens.length > 0) {
         const [shorter, longer] = targetTokens.length <= providerTokens.length
@@ -1142,6 +1145,7 @@ if (isDestinationSwitch) {
     'et': 'ethiopian airlines', 'ww': 'wow air', 'sa': 'south african airways',
     'rw': 'rwandair', 'pw': 'precision air', 'kl': 'klm',
     'jw': 'jw marriott', 'sw': 'swiss',
+    'jm': 'jambojet', 'p2': 'air kenya', 'f2': 'safarilink aviation', '5h': 'fly540', 'tc': 'air tanzania',   // PROVIDER PATCH
   };
 
   _expandProviderAliases(normalizedTarget) {
