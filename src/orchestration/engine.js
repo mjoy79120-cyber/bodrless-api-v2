@@ -930,8 +930,10 @@ if (isDestinationSwitch) {
     if (rankedPackages.length > 0) {
       const dateLabel = ` — ${depDateFmt}${retDateFmt ? ` to ${retDateFmt}` : ''}`;
       const isFlightOnlySearch = rankedPackages.length > 0 && rankedPackages.every(p => p._flightOnly);
-      responseText = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
-      if (_hasPrefs && _adv.intro) responseText += ' ' + _adv.intro;
+      let _intro; // VOICE PATCH
+      try { _intro = require('./responseVoice').resultsIntro({ dest, count: rankedPackages.length, dateLabel, adv: _hasPrefs ? _adv : null, history: conversationHistory, seed: sessionId }); }
+      catch (_) { _intro = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (_hasPrefs && _adv.intro ? ' ' + _adv.intro : ''); }
+      responseText = _intro + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
       { const _lines = _advisor.describeOptions(rankedPackages); if (_lines) responseText += '\n\n' + _lines; }
 
       if (tripParams._accessibleTransfers?.length > 0) {
@@ -1017,6 +1019,7 @@ if (isDestinationSwitch) {
   }
 
   _warmTripIntro() {
+    try { return require('./responseVoice').tripIntro({ seed: String(Date.now()) }); } catch (_) { /* fall through to the old pool */ }   // VOICE PATCH
     const pool = [
       "Here's your complete trip, leg by leg. I've taken care of the planning.",
       "Leave it with me. Your whole trip is below, broken down leg by leg.",
@@ -2049,6 +2052,14 @@ if (isDestinationSwitch) {
   }
 
   _buildClarificationResponse({ sessionId, prompt, question, tripParams, intent, conversationHistory, awaitingClarification }) {
+    // VOICE PATCH: say it the way a person would, using what the user already told us
+    try {
+      question = require('./responseVoice').rephraseQuestion(question, {
+        type: awaitingClarification && awaitingClarification.type,
+        dest: tripParams && tripParams.destination, legDest: awaitingClarification && awaitingClarification.destination,
+        prefs: tripParams && tripParams._prefs, prompt, history: conversationHistory, seed: sessionId,
+      });
+    } catch (_) { /* keep the original wording */ }
     // CLARIFY PATCH: keep what the user asked for ("evening", "cheapest", "direct"...) while we ask our question
     let _keptPrefs = tripParams && tripParams._prefs;
     try { const _adv = require('./packageAdvisor'); _keptPrefs = _adv.mergePrefs(_keptPrefs, _adv.parsePreferences(prompt)); } catch (_) {}
