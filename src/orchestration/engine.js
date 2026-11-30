@@ -930,8 +930,10 @@ if (isDestinationSwitch) {
     if (rankedPackages.length > 0) {
       const dateLabel = ` — ${depDateFmt}${retDateFmt ? ` to ${retDateFmt}` : ''}`;
       const isFlightOnlySearch = rankedPackages.length > 0 && rankedPackages.every(p => p._flightOnly);
-      responseText = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
-      if (_hasPrefs && _adv.intro) responseText += ' ' + _adv.intro;
+      let _intro; // VOICE PATCH
+      try { _intro = require('./responseVoice').resultsIntro({ dest, count: rankedPackages.length, dateLabel, adv: _hasPrefs ? _adv : null, history: conversationHistory, seed: sessionId }); }
+      catch (_) { _intro = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (_hasPrefs && _adv.intro ? ' ' + _adv.intro : ''); }
+      responseText = _intro + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
       { const _lines = _advisor.describeOptions(rankedPackages); if (_lines) responseText += '\n\n' + _lines; }
 
       if (tripParams._accessibleTransfers?.length > 0) {
@@ -1017,6 +1019,7 @@ if (isDestinationSwitch) {
   }
 
   _warmTripIntro() {
+    try { return require('./responseVoice').tripIntro({ seed: String(Date.now()) }); } catch (_) { /* fall through to the old pool */ }   // VOICE PATCH
     const pool = [
       "Here's your complete trip, leg by leg. I've taken care of the planning.",
       "Leave it with me. Your whole trip is below, broken down leg by leg.",
@@ -1123,8 +1126,11 @@ if (isDestinationSwitch) {
     return transportList.filter(t => {
       const providerName = this._normalize(t.airline || t.provider || '');
       const providerCode = this._normalize(t.airlineCode || '');
-      if (providerName && (providerName.includes(target) || target.includes(providerName))) return true;
-      if (providerCode && (providerCode === target || target.includes(providerCode))) return true;
+      if (providerName && ((target.length >= 3 && providerName.includes(target)) || (providerName.length >= 3 && target.includes(providerName)))) return true;   // PROVIDER PATCH: 2-letter queries match codes, not names
+      // PROVIDER PATCH: "jambo jet" should match "Jambojet" (spacing differs between users and suppliers)
+      { const _c = (s) => String(s).replace(/ /g, '');
+        if (providerName && _c(target).length >= 4 && _c(providerName).length >= 4 && (_c(providerName).includes(_c(target)) || _c(target).includes(_c(providerName)))) return true; }
+      if (providerCode && (providerCode === target || targetTokens.includes(providerCode))) return true;   // PROVIDER PATCH
       const providerTokens = providerName.split(' ').filter(Boolean);
       if (targetTokens.length > 0 && providerTokens.length > 0) {
         const [shorter, longer] = targetTokens.length <= providerTokens.length
@@ -1142,6 +1148,7 @@ if (isDestinationSwitch) {
     'et': 'ethiopian airlines', 'ww': 'wow air', 'sa': 'south african airways',
     'rw': 'rwandair', 'pw': 'precision air', 'kl': 'klm',
     'jw': 'jw marriott', 'sw': 'swiss',
+    'jm': 'jambojet', 'p2': 'air kenya', 'f2': 'safarilink aviation', '5h': 'fly540', 'tc': 'air tanzania',   // PROVIDER PATCH
   };
 
   _expandProviderAliases(normalizedTarget) {
@@ -2045,6 +2052,14 @@ if (isDestinationSwitch) {
   }
 
   _buildClarificationResponse({ sessionId, prompt, question, tripParams, intent, conversationHistory, awaitingClarification }) {
+    // VOICE PATCH: say it the way a person would, using what the user already told us
+    try {
+      question = require('./responseVoice').rephraseQuestion(question, {
+        type: awaitingClarification && awaitingClarification.type,
+        dest: tripParams && tripParams.destination, legDest: awaitingClarification && awaitingClarification.destination,
+        prefs: tripParams && tripParams._prefs, prompt, history: conversationHistory, seed: sessionId,
+      });
+    } catch (_) { /* keep the original wording */ }
     // CLARIFY PATCH: keep what the user asked for ("evening", "cheapest", "direct"...) while we ask our question
     let _keptPrefs = tripParams && tripParams._prefs;
     try { const _adv = require('./packageAdvisor'); _keptPrefs = _adv.mergePrefs(_keptPrefs, _adv.parsePreferences(prompt)); } catch (_) {}
