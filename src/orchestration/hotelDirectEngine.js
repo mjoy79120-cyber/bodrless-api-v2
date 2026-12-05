@@ -1603,7 +1603,13 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
   const isLookupIntent = /\b(find|look up|retrieve|show|view|check|my booking|my reservation|booking ref|reference)\b/.test(lower) &&
                          /\b(booking|reservation|ref|reference|status)\b/.test(lower);
 
-  if (!isCancelIntent && !isModifyIntent && !isLookupIntent) return null;
+  // If the last assistant message asked for identity, treat this as a verification reply
+  const lastAssistant = [...(conversationHistory || [])].reverse().find(m => (m.role || '') === 'assistant');
+  const askedForIdentity = lastAssistant && /please.*(phone|email).*book|phone.*or.*email.*booked|security.*phone|email.*booked with/i.test(lastAssistant.content || lastAssistant.text || '');
+  const hasRefInHistory = [...(conversationHistory || [])].some(m => /\bHTL-\d{8,}\b/i.test(m.content || m.text || ''));
+  const isVerificationReply = askedForIdentity && hasRefInHistory && !isCancelIntent && !isModifyIntent;
+  if (isVerificationReply) { /* treat as lookup */ }
+  else if (!isCancelIntent && !isModifyIntent && !isLookupIntent) return null;
 
   const allText = [prompt, ...(conversationHistory || []).slice(-6).map(m => m.content || m.text || '')].join(' ');
   const _userText = [...(conversationHistory || []).slice(-10).filter(m => (m.role || 'user') === 'user').map(m => m.content || m.text || ''), prompt].join(' ');
@@ -1616,7 +1622,7 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
   console.log('[ManageIntent]', { ref, phone: phone ? '***' : null, email: email ? '***' : null, isCancelIntent, isModifyIntent, isLookupIntent });
 
   // ── LOOKUP ─────────────────────────────────────────────────────────────────
-  if (isLookupIntent && !isCancelIntent && !isModifyIntent) {
+  if ((isLookupIntent || isVerificationReply) && !isCancelIntent && !isModifyIntent) {
     if (!ref && !phone && !email)
       return clarify("Sure — could you share your booking reference or the phone number or email you used when you booked?");
     if (!ref)
