@@ -589,8 +589,6 @@ TOTAL DUE:    ${currency} ${Number(reservation.gross_amount).toLocaleString()}
 
 Special requests: ${reservation.special_requests || 'None'}
 
-Bodrless commission (${(reservation.commission_rate * 100).toFixed(1)}%):
-${currency} ${Number(reservation.commission_amount).toLocaleString()} — invoiced monthly.
     `.trim();
 
     require('./hotelAlerts').alertHotel({
