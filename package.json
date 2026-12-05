@@ -32,6 +32,7 @@
     "multer": "^2.1.1",
     "nanoid": "^6.0.1",
     "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.3",
     "playwright-chromium": "^1.63.0",
     "rate-limit-redis": "^6.0.1",
     "redis": "^4.6.10",

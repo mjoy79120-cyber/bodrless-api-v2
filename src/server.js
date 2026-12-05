@@ -97,6 +97,8 @@ app.use('/api/hotel',    hotelRoutes);
 app.use('/api/hotel', require('./routes/hotelChats'));
 app.use('/api/hotel', require('./routes/hotelWishes'));
 app.use('/hotel-admin',  hotelAdminRouter);
+const { voucherRoute } = require('./routes/hotelVoucher');
+app.get('/voucher/:ref', voucherRoute(require('./utils/supabase')));
 app.use('/api/agencies', agencyRoutes);
 app.use('/admin',        adminRoutes);
 

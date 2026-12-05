@@ -19,6 +19,7 @@ try {
   logger.warn('IntaSend not loaded in hotelDirectBookingService', { error: e.message });
 }
 
+/*notify-v2*/
 class HotelDirectBookingService {
 
   async createReservation({
@@ -125,10 +126,25 @@ class HotelDirectBookingService {
 
       logger.info('HotelDirect: reservation created', { reservationRef, groupSlug: group.slug, grossAmount, commissionAmount });
 
+      //DEMOVOUCHER:create
+      let voucherLink = null;
+      try { voucherLink = require('../routes/hotelVoucher').voucherUrl(reservationRef); }
+      catch (e) { logger.warn('HotelDirect: voucher link failed', { error: e.message }); }
+      if (process.env.DEMO_VOUCHERS === '1') {
+        (async () => {
+          const { data: full } = await supabase
+            .from('hotel_reservations')
+            .select('*, hotel_groups(name), hotel_properties(name, address, location, check_in_time, check_out_time), room_types(name, bed_type, view), rate_plans(name, meal_plan)')
+            .eq('id', reservation.id).single();
+          if (full) await this._sendGuestVoucher(full);
+        })().catch(err => logger.error('HotelDirect: demo voucher failed', { error: err.message }));
+      }
+
       return {
         success:          true,
         reservationRef,
         reservationId:    reservation.id,
+        voucherUrl:       voucherLink,
         grossAmount,
         commissionAmount,
         currency,
@@ -255,74 +271,107 @@ class HotelDirectBookingService {
   // MODIFY RESERVATION
   // Updates dates and recalculates totals.
   // ─────────────────────────────
-  async modifyReservation({ reservationRef, newCheckIn, newCheckOut, specialRequests }) {
+  async modifyReservation({ reservationRef, newCheckIn, newCheckOut, specialRequests, guestPhone, guestEmail }) {
     try {
       const { data: reservation } = await supabase
         .from('hotel_reservations')
-        .select('id, status, group_id, rate_plan_id, adults, children, currency, ancillary_total')
+        .select('id, status, group_id, property_id, rate_plan_id, adults, children, currency, ancillary_total, guest_name, guest_phone, guest_email, check_in, check_out, nights')
         .eq('reservation_ref', reservationRef)
         .single();
 
-      if (!reservation) {
-        return { success: false, error: 'Reservation not found.' };
-      }
-      if (reservation.status === 'cancelled') {
-        return { success: false, error: 'Cannot modify a cancelled reservation.' };
+      if (!reservation) return { success: false, error: 'Reservation not found.' };
+      if (reservation.status === 'cancelled') return { success: false, error: 'Cannot modify a cancelled reservation.' };
+
+      const storedLast6 = reservation.guest_phone?.replace(/\D/g,'').slice(-9);
+      const givenLast6  = guestPhone?.replace(/\D/g,'').slice(-9);
+      const phoneMatch  = guestPhone && reservation.guest_phone && storedLast6 === givenLast6;
+      const emailMatch  = guestEmail && reservation.guest_email &&
+        reservation.guest_email.toLowerCase() === guestEmail.toLowerCase();
+      console.log('[CancelIdentity]', { guestPhone, storedPhone: reservation.guest_phone, storedLast6, givenLast6, phoneMatch, emailMatch });
+      if (!phoneMatch && !emailMatch) {
+        return { success: false, error: 'Could not verify your identity. Please provide the phone number or email used when booking.' };
       }
 
       const checkIn  = new Date(newCheckIn);
       const checkOut = new Date(newCheckOut);
       const nights   = Math.round((checkOut - checkIn) / (1000 * 60 * 60 * 24));
+      if (nights <= 0) return { success: false, error: 'Check-out must be after check-in.' };
 
-      if (nights <= 0) {
-        return { success: false, error: 'Check-out must be after check-in.' };
-      }
-
-      // Fetch rate plan to recalculate totals
-      const { data: ratePlan } = await supabase
+      const { data: bookedPlan } = await supabase
         .from('rate_plans')
-        .select('price_per_night, extra_adult_surcharge, child_surcharge')
+        .select('room_type_id, name, price_per_night')
         .eq('id', reservation.rate_plan_id)
         .single();
-
-      const pricePerNight  = ratePlan?.price_per_night || 0;
-      const roomTotal      = pricePerNight * nights;
+      const { data: samePlans } = bookedPlan ? await supabase
+        .from('rate_plans')
+        .select('price_per_night, season_start, season_end')
+        .eq('room_type_id', bookedPlan.room_type_id)
+        .eq('name', bookedPlan.name)
+        .eq('is_active', true) : { data: [] };
+      const _plans = (samePlans && samePlans.length) ? samePlans : (bookedPlan ? [{ price_per_night: bookedPlan.price_per_night, season_start: null, season_end: null }] : []);
+      let roomTotal = 0;
+      for (let i = 0; i < nights; i++) {
+        const d = new Date(checkIn.getTime() + i * 86400000).toISOString().slice(0, 10);
+        const hit = _plans.find(p => (!p.season_start || p.season_start <= d) && (!p.season_end || p.season_end >= d));
+        if (!hit) return { success: false, error: `Sorry, this room is not available at this rate on ${d}. Please choose different dates.` };
+        roomTotal += Number(hit.price_per_night);
+      }
       const ancillaryTotal = Number(reservation.ancillary_total) || 0;
       const grossAmount    = roomTotal + ancillaryTotal;
+      const currency       = reservation.currency || 'KES';
 
       const updates = {
-        check_in:     newCheckIn,
-        check_out:    newCheckOut,
-        nights,
-        room_total:   roomTotal,
-        gross_amount: grossAmount,
-        updated_at:   new Date().toISOString(),
+        check_in: newCheckIn, check_out: newCheckOut, nights,
+        room_total: roomTotal, gross_amount: grossAmount,
+        updated_at: new Date().toISOString(),
       };
       if (specialRequests !== undefined) updates.special_requests = specialRequests;
+      await supabase.from('hotel_reservations').update(updates).eq('reservation_ref', reservationRef);
 
-      await supabase
-        .from('hotel_reservations')
-        .update(updates)
-        .eq('reservation_ref', reservationRef);
+      const { data: group } = await supabase
+        .from('hotel_groups')
+        .select('commission_rate, notification_email, revenue_manager_email, name')
+        .eq('id', reservation.group_id)
+        .single();
 
-      // Update commission ledger with new gross
-      const commissionRate = 0.05; // will be overridden by group rate if needed
+      const commissionRate   = group?.commission_rate || 0.05;
       const commissionAmount = Math.round(grossAmount * commissionRate * 100) / 100;
-      await supabase
-        .from('commission_ledger')
+      await supabase.from('commission_ledger')
         .update({ gross_amount: grossAmount, commission_amount: commissionAmount })
         .eq('reservation_ref', reservationRef);
 
-      logger.info('HotelDirect: reservation modified', { reservationRef, newCheckIn, newCheckOut, nights });
+      require('./hotelAlerts').alertHotel({
+        groupId:    reservation.group_id,
+        propertyId: reservation.property_id,
+        subject:    `Reservation Modified ${reservationRef} - ${reservation.guest_name}`,
+        text: [
+          `Reservation Modified - ${reservationRef}`,
+          ``,
+          `Guest:         ${reservation.guest_name}`,
+          `Phone:         ${reservation.guest_phone || 'N/A'}`,
+          `Email:         ${reservation.guest_email || 'N/A'}`,
+          ``,
+          `Old dates:     ${reservation.check_in} to ${reservation.check_out}`,
+          `New check-in:  ${newCheckIn}`,
+          `New check-out: ${newCheckOut}`,
+          `Nights:        ${nights}`,
+          `New total:     ${currency} ${Number(grossAmount).toLocaleString()}`,
+          specialRequests ? `Special requests: ${specialRequests}` : '',
+          ``,
+          `Modified by the guest via the chat widget. Please update your records.`,
+        ].filter(l => l !== undefined).join('\n'),
+      }).catch(err => logger.warn('HotelDirect: hotel modify alert failed', { error: err.message }));
 
-      return {
-        success:        true,
-        reservationRef,
-        newCheckIn,
-        newCheckOut,
-        nights,
-        note:           'Modification recorded. The hotel will confirm your updated dates shortly.',
-      };
+      await this._notifyGuest({
+        type: 'modified', reservationRef,
+        guestName: reservation.guest_name, guestEmail: reservation.guest_email,
+        checkIn: newCheckIn, checkOut: newCheckOut, nights,
+        grossAmount, currency, hotelName: group?.name || 'the hotel',
+      });
+
+      logger.info('HotelDirect: reservation modified', { reservationRef, newCheckIn, newCheckOut, nights });
+      return { success: true, reservationRef, newCheckIn, newCheckOut, nights, newTotal: grossAmount, currency,
+        note: 'Your dates have been updated. A confirmation has been sent to your email.' };
 
     } catch (err) {
       logger.error('HotelDirect: modifyReservation threw', { error: err.message });
@@ -330,43 +379,109 @@ class HotelDirectBookingService {
     }
   }
 
-  async cancelReservation({ reservationRef, reason, cancelledBy = 'guest' }) {
+  async cancelReservation({ reservationRef, reason, cancelledBy = 'guest', guestPhone, guestEmail }) {
     try {
       const { data: reservation } = await supabase
         .from('hotel_reservations')
-        .select('id, status, group_id')
+        .select('id, status, group_id, property_id, guest_name, guest_phone, guest_email, check_in, check_out, nights, gross_amount, currency')
         .eq('reservation_ref', reservationRef)
         .single();
 
-      if (!reservation) {
-        return { success: false, error: 'Reservation not found.' };
-      }
-      if (reservation.status === 'cancelled') {
-        return { success: false, error: 'Reservation already cancelled.', alreadyCancelled: true };
+      if (!reservation) return { success: false, error: 'Reservation not found.' };
+      if (reservation.status === 'cancelled') return { success: false, error: 'Reservation already cancelled.', alreadyCancelled: true };
+
+      const storedLast6 = reservation.guest_phone?.replace(/\D/g,'').slice(-9);
+      const givenLast6  = guestPhone?.replace(/\D/g,'').slice(-9);
+      const phoneMatch  = guestPhone && reservation.guest_phone && storedLast6 === givenLast6;
+      const emailMatch  = guestEmail && reservation.guest_email &&
+        reservation.guest_email.toLowerCase() === guestEmail.toLowerCase();
+      console.log('[CancelIdentity]', { guestPhone, storedPhone: reservation.guest_phone, storedLast6, givenLast6, phoneMatch, emailMatch });
+      if (!phoneMatch && !emailMatch) {
+        return { success: false, error: 'Could not verify your identity. Please provide the phone number or email used when booking.' };
       }
 
-      await supabase
-        .from('hotel_reservations')
+      await supabase.from('hotel_reservations')
         .update({ status: 'cancelled', updated_at: new Date().toISOString() })
         .eq('reservation_ref', reservationRef);
-
-      await supabase
-        .from('commission_ledger')
+      await supabase.from('commission_ledger')
         .update({ status: 'waived' })
         .eq('reservation_ref', reservationRef);
 
-      logger.info('HotelDirect: reservation cancelled', { reservationRef, cancelledBy, reason });
+      const { data: group } = await supabase
+        .from('hotel_groups')
+        .select('notification_email, revenue_manager_email, name')
+        .eq('id', reservation.group_id)
+        .single();
 
-      return {
-        success:        true,
-        reservationRef,
-        status:         'cancelled',
-        note:           'Cancellation recorded. Please contact the hotel regarding any refund.',
-      };
+      const currency = reservation.currency || 'KES';
+
+      require('./hotelAlerts').alertHotel({
+        groupId:    reservation.group_id,
+        propertyId: reservation.property_id,
+        subject:    `Reservation Cancelled ${reservationRef} - ${reservation.guest_name}`,
+        text: [
+          `Reservation Cancelled - ${reservationRef}`,
+          ``,
+          `Guest:     ${reservation.guest_name}`,
+          `Phone:     ${reservation.guest_phone || 'N/A'}`,
+          `Email:     ${reservation.guest_email || 'N/A'}`,
+          ``,
+          `Check-in:  ${reservation.check_in}`,
+          `Check-out: ${reservation.check_out}`,
+          `Nights:    ${reservation.nights}`,
+          `Value:     ${currency} ${Number(reservation.gross_amount).toLocaleString()}`,
+          ``,
+          reason ? `Reason: ${reason}` : 'Cancelled by the guest via the chat widget.',
+          ``,
+          'Please update your records.',
+        ].join('\n'),
+      }).catch(err => logger.warn('HotelDirect: hotel cancel alert failed', { error: err.message }));
+
+      await this._notifyGuest({
+        type: 'cancelled', reservationRef,
+        guestName: reservation.guest_name, guestEmail: reservation.guest_email,
+        checkIn: reservation.check_in, checkOut: reservation.check_out,
+        nights: reservation.nights, grossAmount: reservation.gross_amount,
+        currency, hotelName: group?.name || 'the hotel', reason,
+      });
+
+      logger.info('HotelDirect: reservation cancelled', { reservationRef, cancelledBy, reason });
+      return { success: true, reservationRef, status: 'cancelled',
+        note: 'Your reservation has been cancelled. A confirmation has been sent to your email.' };
 
     } catch (err) {
       logger.error('HotelDirect: cancelReservation threw', { error: err.message });
       return { success: false, error: 'Could not cancel reservation.' };
+    }
+  }
+
+  async _notifyGuest({ type, reservationRef, guestName, guestEmail, checkIn, checkOut, nights, grossAmount, currency, hotelName, reason }) {
+    if (!guestEmail) return;
+    try {
+      const { Resend } = require('resend');
+      const resend = new Resend(process.env.RESEND_API_KEY);
+      const cur   = currency || 'KES';
+      const total = `${cur} ${Number(grossAmount).toLocaleString()}`;
+      const subject = type === 'cancelled'
+        ? `Your reservation ${reservationRef} has been cancelled`
+        : `Your reservation ${reservationRef} has been updated`;
+      const body = type === 'cancelled'
+        ? [`Hi ${guestName},`, '', `Your reservation at ${hotelName} (${reservationRef}) has been cancelled.`,
+           '', `Check-in:  ${checkIn}`, `Check-out: ${checkOut}`, `Nights:    ${nights}`, `Value:     ${total}`,
+           '', reason ? `Reason: ${reason}` : '', '',
+           'If you paid in advance, please contact the hotel directly about your refund.',
+           '', 'The Bodrless team'].filter(Boolean).join('\n')
+        : [`Hi ${guestName},`, '', `Your reservation at ${hotelName} (${reservationRef}) has been updated.`,
+           '', `New check-in:  ${checkIn}`, `New check-out: ${checkOut}`,
+           `Nights:        ${nights}`, `New total:     ${total}`,
+           '', 'Please keep this email for your records.', '', 'The Bodrless team'].join('\n');
+      await resend.emails.send({
+        from: process.env.EMAIL_FROM || 'Bodrless <bookings@mail.bodrless.com>',
+        to: guestEmail, subject, text: body,
+      });
+      logger.info('HotelDirect: guest notified', { type, reservationRef, guestEmail });
+    } catch (err) {
+      logger.warn('HotelDirect: guest notify email failed', { error: err.message });
     }
   }
 
@@ -478,17 +593,12 @@ Bodrless commission (${(reservation.commission_rate * 100).toFixed(1)}%):
 ${currency} ${Number(reservation.commission_amount).toLocaleString()} — invoiced monthly.
     `.trim();
 
-    if (group.notification_email) {
-      try {
-        await notificationService.sendEmail({
-          to:      group.notification_email,
-          subject: `New Reservation ${reservation.reservation_ref} — ${guestName}`,
-          text:    emailBody,
-        });
-      } catch (err) {
-        logger.warn('HotelDirect: hotel email failed', { error: err.message });
-      }
-    }
+    require('./hotelAlerts').alertHotel({
+      groupId:    reservation.group_id || group.id,
+      propertyId: reservation.property_id,
+      subject:    `New Reservation ${reservation.reservation_ref} - ${guestName}`,
+      text:       emailBody,
+    }).catch(err => logger.warn('HotelDirect: hotel alert failed', { error: err.message }));
 
     if (group.notification_phone) {
       try {
@@ -558,10 +668,11 @@ Please present this confirmation at check-in.
 
     if (reservation.guest_email) {
       try {
-        await notificationService.sendEmail({
+        await require('./voucherEmail').sendVoucherEmail({
           to:      reservation.guest_email,
-          subject: `Booking confirmed — ${reservation.reservation_ref}`,
+          subject: `Booking confirmed - ${reservation.reservation_ref}`,
           text:    voucherText,
+          link:    (function(){ try { return require('../routes/hotelVoucher').voucherUrl(reservation.reservation_ref); } catch(e) { return null; } })(),
         });
       } catch (err) {
         logger.warn('HotelDirect: guest email voucher failed', { error: err.message });

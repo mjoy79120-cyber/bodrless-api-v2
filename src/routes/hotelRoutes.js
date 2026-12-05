@@ -1,4 +1,4 @@
-/**
+﻿/**
  * HOTEL DIRECT API ROUTES — v2
  * ─────────────────────────────────────────────────────────────
  * Hotel groups are independent tenants — no agency_id.
@@ -226,7 +226,7 @@ router.get('/reservation', requireHotelKey, async (req, res) => {
 // ─────────────────────────────
 router.post('/reservation/modify', requireHotelKey, async (req, res) => {
   try {
-    const { reservationRef, newCheckIn, newCheckOut, specialRequests } = req.body;
+    const { reservationRef, newCheckIn, newCheckOut, specialRequests, guestPhone, guestEmail } = req.body;
 
     if (!reservationRef || !newCheckIn || !newCheckOut) {
       return res.status(400).json({
@@ -262,7 +262,7 @@ router.post('/reservation/modify', requireHotelKey, async (req, res) => {
 // ─────────────────────────────
 router.post('/reservation/cancel', requireHotelKey, async (req, res) => {
   try {
-    const { reservationRef } = req.body;
+    const { reservationRef, reason, cancelledBy, guestPhone, guestEmail } = req.body;
 
     if (!reservationRef) {
       return res.status(400).json({ success: false, error: 'reservationRef is required.' });
@@ -278,8 +278,10 @@ router.post('/reservation/cancel', requireHotelKey, async (req, res) => {
 
     const result = await hotelDirectBookingService.cancelReservation({
       reservationRef,
-      reason:      req.body.reason      || 'Cancelled by guest via widget',
-      cancelledBy: req.body.cancelledBy || 'guest',
+      reason:      reason      || 'Cancelled by guest via widget',
+      cancelledBy: cancelledBy || 'guest',
+      guestPhone,
+      guestEmail,
     });
 
     return res.json(result);
@@ -451,6 +453,21 @@ if (params.nights)        contextParts.push(`${params.nights} night${params.nigh
         text:      `Guest was planning: ${contextSummary}${packageSummary ? ` · Looking at: ${packageSummary}` : ''}`,
       });
     }
+
+    // Alert hotel team that a guest asked for a human
+    try {
+      const _esc = v => String(v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : v)).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+      const _base = process.env.PUBLIC_BASE_URL || process.env.API_BASE_URL || 'https://bodrless-api-v2.onrender.com';
+      require('../services/hotelAlerts').alertHotel({
+        groupId: req.hotelGroup.id,
+        propertyId: null,
+        subject: 'Guest wants to speak to your team - ' + req.hotelGroup.name,
+        html: '<div style="font-family:Arial,sans-serif;max-width:480px"><h3 style="margin:0 0 8px">A guest wants to speak to an agent</h3>' +
+          (contextSummary ? '<p><b>Context:</b> ' + _esc(contextSummary) + '</p>' : '') +
+          (packageSummary ? '<p><b>Looking at:</b> ' + _esc(packageSummary) + '</p>' : '') +
+          '<p><a href="' + _base + '/hotel-admin/chats/' + threadId + '">Open the chat and reply</a></p></div>',
+      }).catch(() => {});
+    } catch (_) {}
 
     logger.info('[CHAT] Thread started', { threadId, groupId, contextSummary });
 

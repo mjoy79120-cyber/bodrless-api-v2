@@ -37,7 +37,7 @@ async function requireHotelKey(req, res, next) {
 
   const { data: group } = await supabase
     .from('hotel_groups')
-    .select('id, name, slug, notification_email, notification_phone')
+    .select('id, name, slug, notification_email, notification_phone, revenue_manager_email')
     .eq('slug', slug)
     .eq('is_active', true)
     .maybeSingle();
@@ -145,8 +145,18 @@ router.post('/chat/start', requireHotelKey, async (req, res) => {
     });
 
     // Notify hotel staff by email if configured
-    if (req.hotelGroup.notification_email) {
-      _notifyStaff(req.hotelGroup, thread.id, contextSummary, packageSummary).catch(() => {});
+    {
+      const _esc = v => String(v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : v)).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+      const _base = process.env.PUBLIC_BASE_URL || process.env.API_BASE_URL || 'https://bodrless-api-v2.onrender.com';
+      require('../services/hotelAlerts').alertHotel({
+        groupId: req.hotelGroup.id,
+        propertyId: thread.property_id || null,
+        subject: 'Guest wants to speak to your team - ' + req.hotelGroup.name,
+        html: '<div style="font-family:Arial,sans-serif;max-width:480px"><h3 style="margin:0 0 8px">A guest wants to speak to an agent</h3>' +
+          (contextSummary ? '<p><b>Context:</b> ' + _esc(contextSummary) + '</p>' : '') +
+          (packageSummary ? '<p><b>Booking:</b> ' + _esc(packageSummary) + '</p>' : '') +
+          '<p><a href="' + _base + '/hotel-admin/chats/' + thread.id + '">Open the chat and reply</a></p></div>',
+      }).catch(() => {});
     }
 
     logger.info('[HOTEL CHAT] Thread opened', {
@@ -376,15 +386,15 @@ router.post('/chat/admin/close', requireHotelAdmin, async (req, res) => {
 // ─────────────────────────────
 // STAFF EMAIL NOTIFICATION
 // ─────────────────────────────
-async function _notifyStaff(group, threadId, contextSummary, packageSummary) {
+async function _notifyStaff(group, threadId, contextSummary, packageSummary, toEmail) {
   try {
     const { Resend } = require('resend');
     const resend = new Resend(process.env.RESEND_API_KEY);
     const adminUrl = `${process.env.API_BASE_URL || 'https://bodrless-api-v2.onrender.com'}/hotel-admin/chats/${threadId}`;
 
     await resend.emails.send({
-      from:    process.env.RESEND_FROM || 'noreply@bodrless.com',
-      to:      group.notification_email,
+      from:    process.env.EMAIL_FROM || 'Bodrless <onboarding@resend.dev>',
+      to:      toEmail || group.notification_email,
       subject: `💬 New live chat — ${group.name}`,
       html: `
         <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;">

@@ -1380,6 +1380,9 @@ router.post('/properties/:id/ancillaries/:sid/toggle', requireHotelAuth, async (
 // ─────────────────────────────
 // RESERVATIONS — list + detail
 // ─────────────────────────────
+const { renderConfirmationRoute } = require('./hotelConfirmation');
+router.get('/reservations/:ref/confirmation', requireHotelAuth, renderConfirmationRoute(supabase));
+
 router.get('/reservations', requireHotelAuth, async (req, res) => {
   const status = req.query.status || 'all';
   let query = supabase
