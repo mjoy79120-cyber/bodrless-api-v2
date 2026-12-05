@@ -1,4 +1,4 @@
-// HOTEL DIRECT ENGINE — v10.1
+﻿// HOTEL DIRECT ENGINE — v10.1
 // Changes from v10.0:
 // - _findProperties: replaced boolean filter with scored matching.
 //   Detects shared brand prefix words (e.g. "sarova") so distinctive
@@ -347,6 +347,9 @@ class HotelDirectEngine {
       }
 
       const allProperties = await this._getAllProperties(group.id);
+      // ── Manage intent (cancel / modify / lookup) ──────────────────────────
+      const manageResult = await _detectManageIntent(prompt, conversationHistory, group);
+      if (manageResult) return manageResult;
 
       // ── Guest memory ────────────────────────────────────────────────
       const guestPhone  = previousParams?.guestPhone || context.guestPhone || null;
@@ -832,10 +835,18 @@ class HotelDirectEngine {
         }
 
         // Free cancellation — process immediately
-        await supabase
-          .from('hotel_reservations')
-          .update({ status: 'cancelled', updated_at: new Date().toISOString() })
-          .eq('id', reservation.id);
+        const _id = _extractIdentity(prompt, conversationHistory);
+        if (!_id.phone && !_id.email)
+          return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
+            `To cancel ${reservation.reservation_ref} I also need the phone number or email you booked with, to verify it's you.`,
+            [], { needsClarification: true, isManagement: true }, prompt);
+        const _cres = await require('../services/hotelDirectBookingService').cancelReservation({
+          reservationRef: reservation.reservation_ref, cancelledBy: 'guest', guestPhone: _id.phone, guestEmail: _id.email,
+        });
+        if (!_cres.success)
+          return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
+            _cres.error || 'I could not cancel that booking. Please check the phone or email and try again.',
+            [], { needsClarification: true, isManagement: true }, prompt);
 
         logger.info('[HOTEL DIRECT] Reservation cancelled', {
           reservationRef: reservation.reservation_ref, groupId: group.id,
@@ -885,14 +896,19 @@ class HotelDirectEngine {
         }
 
         // Free modification — process immediately
-        await supabase
-          .from('hotel_reservations')
-          .update({
-            check_in:   newCheckIn,
-            check_out:  resolvedCheckOut,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', reservation.id);
+        const _id = _extractIdentity(prompt, conversationHistory);
+        if (!_id.phone && !_id.email)
+          return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
+            `To change ${reservation.reservation_ref} I also need the phone number or email you booked with, to verify it's you.`,
+            [], { needsClarification: true, isManagement: true }, prompt);
+        const _mres = await require('../services/hotelDirectBookingService').modifyReservation({
+          reservationRef: reservation.reservation_ref, newCheckIn, newCheckOut: resolvedCheckOut,
+          guestPhone: _id.phone, guestEmail: _id.email,
+        });
+        if (!_mres.success)
+          return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
+            _mres.error || 'I could not change that booking. Please check the phone or email and try again.',
+            [], { needsClarification: true, isManagement: true }, prompt);
 
         logger.info('[HOTEL DIRECT] Reservation modified', {
           reservationRef: reservation.reservation_ref, newCheckIn, newCheckOut: resolvedCheckOut,
@@ -1564,4 +1580,179 @@ class HotelDirectEngine {
   }
 }
 
+
+// ── MANAGE INTENT DETECTOR ──────────────────────────────────────────────────
+function _extractIdentity(prompt, conversationHistory) {
+  const userText = [...(conversationHistory || []).slice(-10).filter(m => (m.role || 'user') === 'user').map(m => m.content || m.text || ''), prompt].join(' ');
+  const noRef = userText.replace(/\bHTL-\d+\b/gi, '');
+  const phones = noRef.match(/(?:(?:\+?254|0)[17]\d{8})/g) || [];
+  const emails = noRef.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g) || [];
+  return { phone: phones.length ? phones[phones.length - 1].replace(/[\s\-]/g, '') : null, email: emails.length ? emails[emails.length - 1] : null };
+}
+
+/*notify-v2*/
+async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
+  const clarify = (text) => ({ text, needsClarification: true, packages: [], conversationHistory });
+
+  const POLICY_NOTE = "\n\n_📋 Note: Cancellation and modification policies vary by rate. Check your confirmation email for the specific terms that apply to your booking, or contact the hotel directly._";
+
+  const lower = prompt.toLowerCase();
+  const isCancelIntent = /\b(cancel|cancellation|cancel my|delete my booking)\b/.test(lower);
+  const isModifyIntent = /\b(change|modify|update|move|reschedule|extend|shorten|new dates?)\b/.test(lower) &&
+                         /\b(booking|reservation|dates?|check.?in|check.?out|stay)\b/.test(lower);
+  const isLookupIntent = /\b(find|look up|retrieve|show|view|check|my booking|my reservation|booking ref|reference)\b/.test(lower) &&
+                         /\b(booking|reservation|ref|reference|status)\b/.test(lower);
+
+  if (!isCancelIntent && !isModifyIntent && !isLookupIntent) return null;
+
+  const allText = [prompt, ...(conversationHistory || []).slice(-6).map(m => m.content || m.text || '')].join(' ');
+  const _userText = [...(conversationHistory || []).slice(-10).filter(m => (m.role || 'user') === 'user').map(m => m.content || m.text || ''), prompt].join(' ');
+  const _refMatches = _userText.match(/\bHTL-\d{8,}\b/gi);
+  const ref     = _refMatches ? _refMatches[_refMatches.length - 1].toUpperCase() : null;
+  const promptNoRef = prompt.replace(/\b[A-Z]{3,4}-[A-Z0-9]{4,}\b/gi, '');
+  const phone   = (allText.match(/(?:(?:\+?254|0)[17]\d{8})/) || [])[0]?.replace(/[\s\-]/g,'') || null;
+  const email   = (promptNoRef.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/) || [])[0] || null;
+
+  console.log('[ManageIntent]', { ref, phone: phone ? '***' : null, email: email ? '***' : null, isCancelIntent, isModifyIntent, isLookupIntent });
+
+  // ── LOOKUP ─────────────────────────────────────────────────────────────────
+  if (isLookupIntent && !isCancelIntent && !isModifyIntent) {
+    if (!ref && !phone && !email)
+      return clarify("Sure — could you share your booking reference or the phone number or email you used when you booked?");
+    if (!ref)
+      return clarify("I need your booking reference to look that up — it was in your confirmation email and looks like HTL-XXXXXXXX.");
+
+    const { data: res } = await supabase
+      .from('hotel_reservations')
+      .select('reservation_ref, status, guest_name, check_in, check_out, nights, gross_amount, currency, guest_phone, guest_email')
+      .eq('reservation_ref', ref).eq('group_id', hotelGroup.id).single();
+
+    if (!res)
+      return clarify(`I couldn't find a reservation with reference ${ref}. Please double-check the reference, or give me the phone or email you booked with.`);
+
+    const phoneOk = phone && res.guest_phone?.replace(/\D/g,'').endsWith(phone.replace(/\D/g,'').slice(-9));
+    const emailOk = email && res.guest_email?.toLowerCase() === email.toLowerCase();
+    if (!phone && !email)
+      return clarify("For your security, please also share the phone number or email you booked with, and I'll bring up the booking.");
+    if (!phoneOk && !emailOk)
+      return clarify("I found that reference but the phone or email doesn't match our records. Could you double-check?");
+
+    const cur = res.currency || 'KES';
+    const statusLabel =
+      res.status === 'cancelled' ? '❌ Cancelled' :
+      res.status === 'confirmed' ? '✅ Confirmed — payment due at check-in' :
+      res.status === 'paid'      ? '✅ Confirmed & Paid' : res.status;
+
+    return {
+      text: ["Here's your reservation:", '',
+        `📋 ${res.reservation_ref}`, `👤 ${res.guest_name}`,
+        `🏨 Check-in:  ${res.check_in}`, `🏁 Check-out: ${res.check_out}`,
+        `🌙 ${res.nights} nights`, `💰 ${cur} ${Number(res.gross_amount).toLocaleString()}`,
+        `Status: ${statusLabel}`, '',
+        res.status !== 'cancelled' ? 'Would you like to modify the dates or cancel?' : '',
+      ].filter(l => l !== undefined).join('\n'),
+      needsClarification: false, packages: [], conversationHistory,
+    };
+  }
+
+  // ── CANCEL ─────────────────────────────────────────────────────────────────
+  if (isCancelIntent) {
+    if (!ref && !phone && !email)
+      return clarify("I can help you cancel your reservation. Could you share your booking reference along with the phone number or email you booked with?" + POLICY_NOTE);
+
+    if (!ref && (phone || email)) {
+      const query = supabase
+        .from('hotel_reservations')
+        .select('reservation_ref, status, guest_name, check_in, check_out, guest_phone, guest_email')
+        .eq('group_id', hotelGroup.id)
+        .eq('status', 'confirmed');
+
+      if (phone) {
+        const last6 = phone.replace(/\D/g,'').slice(-6);
+        query.ilike('guest_phone', `%${last6}`);
+      } else {
+        query.eq('guest_email', email.toLowerCase());
+      }
+
+      const { data: results } = await query.limit(5);
+
+      if (!results || results.length === 0)
+        return clarify("I couldn't find any active reservations with that phone number or email. Could you double-check, or share your booking reference?");
+      if (results.length === 1) {
+        const r = results[0];
+        return clarify(`I found your reservation ${r.reservation_ref} (${r.guest_name}, ${r.check_in} → ${r.check_out}). Just to confirm — would you like me to cancel this one?` + POLICY_NOTE);
+      }
+      const list = results.map((r, i) => `${i+1}. ${r.reservation_ref} — ${r.check_in} to ${r.check_out}`).join('\n');
+      return clarify(`I found ${results.length} reservations on your account:\n\n${list}\n\nWhich one would you like to cancel? Please share the booking reference.` + POLICY_NOTE);
+    }
+
+    if (!phone && !email)
+      return clarify(`To cancel ${ref}, I also need your phone number or email to verify it's you.` + POLICY_NOTE);
+
+    const hotelDirectBookingService = require('../services/hotelDirectBookingService');
+    const result = await hotelDirectBookingService.cancelReservation({
+      reservationRef: ref, cancelledBy: 'guest', guestPhone: phone, guestEmail: email
+    });
+
+    if (!result.success) {
+      if (result.alreadyCancelled)
+        return clarify(`Reservation ${ref} is already cancelled — there's nothing more to do on our end. If you need a refund or have another question, please contact the hotel directly.`);
+      if (result.notFound)
+        return clarify(`I couldn't find a reservation with reference ${ref}. Please double-check the reference number.`);
+      if (result.identityFailed)
+        return clarify(`I found reservation ${ref} but the phone or email doesn't match our records. Please double-check and try again.`);
+      return clarify(result.error || 'Something went wrong while cancelling. Please try again or contact the hotel directly.');
+    }
+
+    return {
+      text: [`✅ Done — reservation ${ref} has been cancelled.`, '',
+        'A confirmation email is on its way to you.',
+        'If you paid in advance, please contact the hotel directly about your refund.',
+      ].join('\n'),
+      needsClarification: false, packages: [], conversationHistory,
+    };
+  }
+
+  // ── MODIFY ─────────────────────────────────────────────────────────────────
+  if (isModifyIntent) {
+    if (!ref && !phone && !email)
+      return clarify("I can change your dates. Could you share your booking reference, the phone number or email you booked with, and the new dates you'd like?" + POLICY_NOTE);
+    if (!ref)
+      return clarify("To change your dates I need your booking reference — it looks like HTL-XXXXXXXX and was in your confirmation email." + POLICY_NOTE);
+    if (!phone && !email)
+      return clarify(`To modify ${ref}, I also need your phone number or email to verify it's you.` + POLICY_NOTE);
+
+    const isoDates = prompt.match(/\d{4}-\d{2}-\d{2}/g);
+    if (!isoDates || isoDates.length < 2)
+      return clarify(`Got it — what are the new check-in and check-out dates for ${ref}? Please use YYYY-MM-DD format, e.g. 2027-01-15 to 2027-01-18.`);
+
+    const hotelDirectBookingService = require('../services/hotelDirectBookingService');
+    const result = await hotelDirectBookingService.modifyReservation({
+      reservationRef: ref, newCheckIn: isoDates[0], newCheckOut: isoDates[1], guestPhone: phone, guestEmail: email
+    });
+
+    if (!result.success) {
+      if (result.identityFailed)
+        return clarify(`I found reservation ${ref} but the phone or email doesn't match our records. Please double-check and try again.`);
+      if (result.notFound)
+        return clarify(`I couldn't find a reservation with reference ${ref}. Please double-check the reference number.`);
+      return clarify(result.error || 'Something went wrong while updating your reservation. Please try again or contact the hotel.');
+    }
+
+    const cur = result.currency || 'KES';
+    return {
+      text: ['✅ Done — your reservation has been updated:', '',
+        `📋 ${ref}`, `🏨 New check-in:  ${result.newCheckIn}`,
+        `🏁 New check-out: ${result.newCheckOut}`, `🌙 ${result.nights} nights`,
+        `💰 New total: ${cur} ${Number(result.newTotal).toLocaleString()}`, '',
+        'A confirmation email is on its way. The hotel has also been notified.',
+      ].join('\n'),
+      needsClarification: false, packages: [], conversationHistory,
+    };
+  }
+
+  return null;
+}
 module.exports = new HotelDirectEngine();
+
+

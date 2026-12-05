@@ -11,3 +11,12 @@ dist/
 apply-*.cjs
 
 src/adapters/travelport/out/
+*.premoji
+
+patch-*.js
+install-*.js
+fix-*.js
+*.bak*
+*.premoji
+hotelVoucher.js
+hotelConfirmation.js

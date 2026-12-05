@@ -895,7 +895,8 @@ function initHotelWidget(){
           err.style.display='block'; cb.innerText='Confirm reservation'; cb.disabled=false; return;
         }
         form.remove();
-        addMsg('Reservation '+res.data.reservationRef+' confirmed. '+fmtPrice(total,currency)+' due at check-in. Your voucher has been sent.','bot');
+        var vm = addMsg('Reservation '+res.data.reservationRef+' confirmed. '+fmtPrice(total,currency)+' due at check-in. Your voucher has been sent to your email.','bot');
+        if(res.data.voucherUrl){ var va=document.createElement('a'); va.href=res.data.voucherUrl; va.target='_blank'; va.innerText='View your voucher \u2192'; va.style.cssText='display:block;margin-top:8px;font-weight:600;color:#A8824A;'; vm.appendChild(va); }
       })
       .catch(function(){
         err.innerText = 'Network error. Please try again.';
