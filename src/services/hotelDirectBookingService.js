@@ -587,7 +587,7 @@ Room total:   ${currency} ${Number(reservation.room_total).toLocaleString()}
 Add-ons:      ${currency} ${Number(reservation.ancillary_total).toLocaleString()}
 TOTAL DUE:    ${currency} ${Number(reservation.gross_amount).toLocaleString()}
 
-Special requests: ${reservation.special_requests || 'None'}
+${/*guestlines-v1*/(() => { const L = String(reservation.special_requests || '').split('\n').map(l => l.trim()).filter(Boolean); const g = L.filter(l => /^Guest \d+:/.test(l)); const r = L.filter(l => !/^Guest \d+:/.test(l)).join(' '); return (g.length ? g.join('\n') + '\n\n' : '') + 'Special requests: ' + (r || 'None'); })()}
 
     `.trim();
 
@@ -659,7 +659,7 @@ ${ancLines}
 
 Total paid:  ${currency} ${Number(reservation.gross_amount).toLocaleString()}
 
-${reservation.special_requests ? 'Special requests: ' + reservation.special_requests : ''}
+${(() => { const L = String(reservation.special_requests || '').split('\n').map(l => l.trim()).filter(Boolean); const g = L.filter(l => /^Guest \d+:/.test(l)); const r = L.filter(l => !/^Guest \d+:/.test(l)).join(' '); return (g.length ? g.join('\n') + (r ? '\n\n' : '') : '') + (r ? 'Special requests: ' + r : ''); })()}
 
 Please present this confirmation at check-in.
     `.trim();
@@ -718,3 +718,5 @@ Please present this confirmation at check-in.
 }
 
 module.exports = new HotelDirectBookingService();
+
+

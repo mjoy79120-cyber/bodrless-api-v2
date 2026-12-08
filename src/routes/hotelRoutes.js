@@ -458,9 +458,25 @@ if (params.nights)        contextParts.push(`${params.nights} night${params.nigh
     try {
       const _esc = v => String(v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : v)).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
       const _base = process.env.PUBLIC_BASE_URL || process.env.API_BASE_URL || 'https://bodrless-api-v2.onrender.com';
+      /*agent-route-v1*/ const _ap = await (async () => {
+        try {
+          const { data: _props } = await supabase.from('hotel_properties').select('*').eq('group_id', req.hotelGroup.id);
+          const _list = _props || [];
+          const _hay = (JSON.stringify(typeof tripParams !== 'undefined' ? tripParams || {} : {}) + ' ' +
+            JSON.stringify((typeof lastPackages !== 'undefined' ? lastPackages || [] : []).slice(0, 3)) + ' ' +
+            (typeof botHistory !== 'undefined' ? botHistory || [] : []).slice(-10).map(h => (h && (h.content || h.text)) || '').join(' ') + ' ' +
+            (typeof contextSummary !== 'undefined' ? contextSummary : '') + ' ' +
+            (typeof packageSummary !== 'undefined' ? packageSummary : '')).toLowerCase();
+          const _hit = _list.filter(p => {
+            const k = String(p.name || '').toLowerCase().replace(/^sarova\s+/, '').split(/[\s,]+/)[0];
+            return (k && _hay.includes(k)) || _hay.includes(String(p.id));
+          });
+          return _hit.length === 1 ? { one: _hit[0].id, all: [] } : { one: null, all: _list.map(p => p.id) };
+        } catch (e) { return { one: null, all: [] }; }
+      })();
       require('../services/hotelAlerts').alertHotel({
         groupId: req.hotelGroup.id,
-        propertyId: null,
+        propertyId: _ap.one, propertyIds: _ap.all,
         subject: 'Guest wants to speak to your team - ' + req.hotelGroup.name,
         html: '<div style="font-family:Arial,sans-serif;max-width:480px"><h3 style="margin:0 0 8px">A guest wants to speak to an agent</h3>' +
           (contextSummary ? '<p><b>Context:</b> ' + _esc(contextSummary) + '</p>' : '') +
@@ -649,3 +665,5 @@ router.post('/chat/back', requireHotelKey, async (req, res) => {
 });
 
 module.exports = router;
+
+// agent-route-v1-routes
