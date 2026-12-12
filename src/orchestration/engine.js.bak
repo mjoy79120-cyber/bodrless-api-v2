@@ -9,6 +9,8 @@ const destinationIntel = require("../services/destinationIntel");
 const tracking = require("../services/trackingService");
 const travelerIntelligence = require("../services/travelerIntelligence");
 const tripMonitoringService = require("../services/tripMonitoringService");
+const tripStage = require("./tripStage");
+const { classifyKnowledge, answerKnowledge } = require("../services/destinationAdvisor");
 
 const cachedSearch = require('../services/cachedSearch');
 const searchCache = require('../services/searchSessionCache');
@@ -188,6 +190,134 @@ class OrchestrationEngine {
         });
         return await this._continueOrchestration(
           tripParams, agencyId, '', conversationHistory, sessionId, intent, context.channel, context.phone
+        );
+      }
+
+      // ── ITINERARY EDIT GATE ──────────────────────────────────────────────
+      // "make the mara 3 nights", "drop the second nairobi", "add zanzibar after the mara"
+      // Deterministic: no LLM, no restart. Falls through (null) for anything that is not an edit.
+      const _edit = require('./itineraryEditGate').tryEdit(prompt, previousParams);
+      
+    if (_edit) {
+        const _scope = previousParams._pendingProductScope ||
+          { needsTransport: true, needsHotel: true, needsTransfers: true };
+        const _intent = { isFollowUp: true, adjustments: {}, productScope: _scope,
+          wantsCheapest: false, wantsAffordableSort: false, wantsSuggestDates: false };
+
+        if (_edit.kind === 'ask' || _edit.kind === 'error') {
+          return this._buildClarificationResponse({
+            sessionId, prompt,
+            question: _edit.kind === 'ask' ? _edit.question : _edit.message,
+            tripParams: _edit.kind === 'ask'
+              ? { ...previousParams, _pendingEditChoice: _edit.pendingChoice }
+              : previousParams,
+            intent: _intent, conversationHistory, awaitingClarification: null,
+          });
+        }
+
+        const _res = await this._continueOrchestration(
+          { ..._edit.tripParams, agencyId, _itineraryDiff: _edit.diff },
+          agencyId, prompt, conversationHistory, sessionId, _intent, context.channel, context.phone
+        );
+        if (_res && typeof _res.text === 'string') _res.text = `${_edit.message}\n\n${_res.text}`;
+        if (_res) {
+          _res.itineraryDiff = _edit.diff;
+          _res.itineraryEdit = { message: _edit.message, op: _edit.op };
+        }
+        return _res;
+      }
+      // ── END ITINERARY EDIT GATE ──────────────────────────────────────────
+
+      // ── STAGE GATE ───────────────────────────────────────────────────────────
+      // "Thinking about Zanzibar next year, not sure when" is not a search request.
+      // Answer the question, keep the trip as a dateless wish, and never invent a date.
+      const _stage = tripStage.classify(prompt, previousParams);
+
+      if (_stage.mode === 'advise') {
+        const _awaitingDate = previousParams?._awaitingClarification?.type === 'departure_date' && previousParams.destination;
+        const _parsed = _awaitingDate ? { ...previousParams } : await parsePrompt(prompt, null);
+        const _dest = _parsed.destination || previousParams?.destination || null;
+
+        if (_dest) {
+          const _advice = tripStage.buildAdvice(_dest, { reason: _stage.reason, month: _stage.month });
+          const _wish = {
+            ..._parsed,
+            agencyId,
+            destination: _dest,
+            departureDate: null,
+            returnDate: null,
+            trips: null, stops: null, legs: [], isMultiDestination: false,
+            needsOriginClarification: !_parsed.origin && !_parsed.isHotelOnly,
+            _stage: 'dreaming',
+            _dateCertainty: _stage.dateCertainty,
+            _awaitingHotelFollowUp: undefined, _hotelFollowUpSetAt: undefined, _lastFlightPackages: undefined,
+            _tripStore: previousParams?._tripStore || _parsed._tripStore || {},
+          };
+          // TODO: also save _wish to the trip-wish / nudge store so a later nudge can say "still thinking about Zanzibar?"
+          logger.info('Engine: stage gate — advising instead of searching', { reason: _stage.reason, destination: _dest });
+          tracking.logTurn({
+            sessionId, agencyId, channel: context.channel || 'widget', phone: context.phone || null,
+            userMessage: prompt, engineResponse: _advice, packagesCount: 0, needsClarification: true,
+            tripParams: _wish, packages: [],
+          });
+          return this._buildClarificationResponse({
+            sessionId, prompt, question: _advice, tripParams: _wish, intent: null,
+            conversationHistory, awaitingClarification: null,
+          });
+        }
+      }
+
+
+      // ── KNOWLEDGE GATE ───────────────────────────────────────────────────────
+      // Handles visa, budget, activities, safety, seasons questions while the
+      // traveller is still in dreaming mode. Never calls a supplier.
+      {
+        const _kq = classifyKnowledge(prompt, previousParams);
+        if (_kq.type && _kq.type !== 'ready') {
+          const _answer = await answerKnowledge(_kq, prompt, conversationHistory);
+          if (_answer) {
+            const _wish = previousParams
+              ? { ...previousParams, _stage: 'dreaming' }
+              : { agencyId, destination: _kq.destination, departureDate: null, returnDate: null, _stage: 'dreaming' };
+            logger.info('Engine: knowledge gate — answering destination question', { type: _kq.type, destination: _kq.destination });
+            return this._buildClarificationResponse({
+              sessionId, prompt, question: _answer, tripParams: _wish, intent: null,
+              conversationHistory, awaitingClarification: null,
+            });
+          }
+        }
+      }
+
+      // ── STAGE FOLLOW-UP ──────────────────────────────────────────────────────
+      // They were dreaming and have now named a window ("June", "mid March, from Nairobi, 4 nights").
+      // Merge with the saved wish and search, instead of treating it as a "change my dates" edit.
+      if (!_stage.mode && previousParams?._stage === 'dreaming' && previousParams.destination && tripStage.hasWindow(prompt)) {
+        const _fresh = await parsePrompt(prompt, null);
+        const _sameDest = !_fresh.destination || String(_fresh.destination).toLowerCase() === String(previousParams.destination).toLowerCase();
+        const _merged = {
+          ..._fresh,
+          agencyId,
+          destination: _fresh.destination || previousParams.destination,
+          origin: _fresh.origin || (_sameDest ? previousParams.origin : null) || null,
+          _stage: 'narrowing',
+          _tripStore: previousParams._tripStore || {},
+          _channel: context.channel || 'widget',
+          _sendWhatsApp: context.sendWhatsApp || null,
+          bypassCache: !!context.bypassCache,
+        };
+        for (const k of ['nights', 'passengers', 'children', 'childAges', 'budget', 'budgetKES']) {
+          const v = _merged[k];
+          const empty = v == null || (Array.isArray(v) && v.length === 0) || (k === 'passengers' && v <= 1) || (k === 'children' && !v);
+          if (empty && _sameDest && previousParams[k] != null) _merged[k] = previousParams[k];
+        }
+        _merged.needsOriginClarification = !_merged.origin && !_merged.isHotelOnly;
+        const _stageIntent = {
+          isFollowUp: false, adjustments: {},
+          productScope: { needsTransport: true, needsHotel: true, needsTransfers: true },
+          wantsCheapest: false, wantsAffordableSort: false, wantsSuggestDates: false,
+        };
+        return await this._continueOrchestration(
+          _merged, agencyId, prompt, conversationHistory, sessionId, _stageIntent, context.channel, context.phone
         );
       }
 
@@ -699,6 +829,7 @@ if (isDestinationSwitch) {
     console.log("FINAL HOTELS:",             hotels.length);
     console.log("HOTEL SUPPLIERS:", hotels.slice(0, 4).map(h => `${h.name} [${h.supplier}]`));
 
+    const _allOutbound = outboundTransport; // [flight-alternatives]
     let unavailableProviderNote = null;
     let unavailableHotelNote = null;
 
@@ -713,7 +844,18 @@ if (isDestinationSwitch) {
         outboundTransport = obFiltered;
         returnTransport   = retFiltered;
       } else {
-        unavailableProviderNote = `${tripParams.preferredTransportProvider} isn't available on this route, so here are the available options instead.`;
+        const _alt0 = require('./alternativesPlanner').suggestFlightAlternatives({ provider: tripParams.preferredTransportProvider, time: tripParams.preferredTime, flights: _allOutbound });
+        unavailableProviderNote = _alt0 ? _alt0.text : (`${tripParams.preferredTransportProvider} isn't available on this route, so here are the available options instead.`);
+        if (_alt0) outboundTransport = [..._alt0.options, ...outboundTransport.filter(t => !_alt0.options.includes(t))];
+      }
+    }
+
+    // [flight-alternatives] an exact-time request that no flight satisfies: offer the closest real options
+    if (tripParams.preferredTime && !unavailableProviderNote) {
+      const _alt = require('./alternativesPlanner').suggestFlightAlternatives({ provider: tripParams.preferredTransportProvider, time: tripParams.preferredTime, flights: _allOutbound });
+      if (_alt) {
+        unavailableProviderNote = _alt.text;
+        outboundTransport = [..._alt.options, ...outboundTransport.filter(t => !_alt.options.includes(t))];
       }
     }
 
@@ -752,13 +894,19 @@ if (isDestinationSwitch) {
     }
 
     const allRanked = rankPackages(packages, tripParams, travelerProfile);
-    let rankedPackages = allRanked.slice(0, 4);
+    // ── PACKAGE ADVISOR: adapt to what the user asked for (time of day, direct, cheapest, fastest, stars, budget) ──
+    const _advisor = require('./packageAdvisor');
+    tripParams._prefs = _advisor.mergePrefs(tripParams._prefs, _advisor.parsePreferences(prompt));
+    const _hasPrefs = _advisor.hasPrefs(tripParams._prefs);
+    const _adv = _advisor.selectPackages(allRanked, tripParams._prefs, { keepOrder: !_hasPrefs });
+    let rankedPackages = _adv.packages.length ? _adv.packages : allRanked.slice(0, 4);
+    // ── END PACKAGE ADVISOR ──
     if (tripParams.wantsTrain && !rankedPackages.some(p => p.transport?.transportType === 'train')) {
       const trainPkg = allRanked.find(p => p.transport?.transportType === 'train');
       if (trainPkg) rankedPackages[rankedPackages.length - 1] = trainPkg;
     }
 
-    if (scorePackages && context?.phone) {
+    if (scorePackages && context?.phone && !_hasPrefs) {
       try {
         const scored = await scorePackages(rankedPackages, context.phone, supabase, sessionId);
         if (scored.rankedPackages?.length > 0) rankedPackages = scored.rankedPackages;
@@ -782,7 +930,11 @@ if (isDestinationSwitch) {
     if (rankedPackages.length > 0) {
       const dateLabel = ` — ${depDateFmt}${retDateFmt ? ` to ${retDateFmt}` : ''}`;
       const isFlightOnlySearch = rankedPackages.length > 0 && rankedPackages.every(p => p._flightOnly);
-      responseText = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
+      let _intro; // VOICE PATCH
+      try { _intro = require('./responseVoice').resultsIntro({ dest, count: rankedPackages.length, dateLabel, adv: _hasPrefs ? _adv : null, history: conversationHistory, seed: sessionId }); }
+      catch (_) { _intro = this._warmResultsIntro(dest, rankedPackages.length, dateLabel) + (_hasPrefs && _adv.intro ? ' ' + _adv.intro : ''); }
+      responseText = _intro + (unavailableNotes ? ' ' + unavailableNotes : '') + dateNote;
+      { const _lines = _advisor.describeOptions(rankedPackages); if (_lines) responseText += '\n\n' + _lines; }
 
       if (tripParams._accessibleTransfers?.length > 0) {
         const t = tripParams._accessibleTransfers[0];
@@ -867,6 +1019,7 @@ if (isDestinationSwitch) {
   }
 
   _warmTripIntro() {
+    try { return require('./responseVoice').tripIntro({ seed: String(Date.now()) }); } catch (_) { /* fall through to the old pool */ }   // VOICE PATCH
     const pool = [
       "Here's your complete trip, leg by leg. I've taken care of the planning.",
       "Leave it with me. Your whole trip is below, broken down leg by leg.",
@@ -973,8 +1126,11 @@ if (isDestinationSwitch) {
     return transportList.filter(t => {
       const providerName = this._normalize(t.airline || t.provider || '');
       const providerCode = this._normalize(t.airlineCode || '');
-      if (providerName && (providerName.includes(target) || target.includes(providerName))) return true;
-      if (providerCode && (providerCode === target || target.includes(providerCode))) return true;
+      if (providerName && ((target.length >= 3 && providerName.includes(target)) || (providerName.length >= 3 && target.includes(providerName)))) return true;   // PROVIDER PATCH: 2-letter queries match codes, not names
+      // PROVIDER PATCH: "jambo jet" should match "Jambojet" (spacing differs between users and suppliers)
+      { const _c = (s) => String(s).replace(/ /g, '');
+        if (providerName && _c(target).length >= 4 && _c(providerName).length >= 4 && (_c(providerName).includes(_c(target)) || _c(target).includes(_c(providerName)))) return true; }
+      if (providerCode && (providerCode === target || targetTokens.includes(providerCode))) return true;   // PROVIDER PATCH
       const providerTokens = providerName.split(' ').filter(Boolean);
       if (targetTokens.length > 0 && providerTokens.length > 0) {
         const [shorter, longer] = targetTokens.length <= providerTokens.length
@@ -992,6 +1148,7 @@ if (isDestinationSwitch) {
     'et': 'ethiopian airlines', 'ww': 'wow air', 'sa': 'south african airways',
     'rw': 'rwandair', 'pw': 'precision air', 'kl': 'klm',
     'jw': 'jw marriott', 'sw': 'swiss',
+    'jm': 'jambojet', 'p2': 'air kenya', 'f2': 'safarilink aviation', '5h': 'fly540', 'tc': 'air tanzania',   // PROVIDER PATCH
   };
 
   _expandProviderAliases(normalizedTarget) {
@@ -1039,7 +1196,7 @@ if (isDestinationSwitch) {
       const alreadySeen = visitedCities.has(dest);
 
       let role;
-      if (isLastLeg && isOrigin) {
+      if (isLastLeg && (isOrigin || leg._returnLeg)) {
         role = 'departure';
       } else if (index === 0) {
         role = 'arrival';
@@ -1106,6 +1263,15 @@ if (isDestinationSwitch) {
   _resolveInternalTransportModes(origin, destination) {
     const o = this._normalizeCity(origin);
     const d = this._normalizeCity(destination);
+
+    // Safari / bush destinations — road transfer only, no flight search needed
+    const SAFARI_GROUND = [
+      'masai mara', 'maasai mara', 'amboseli', 'tsavo', 'samburu',
+      'ngorongoro', 'serengeti', 'tarangire', 'lake nakuru', 'ol pejeta',
+      'laikipia', 'meru', 'selous', 'ruaha', 'bwindi', 'queen elizabeth',
+      'mikumi', 'nyerere', 'murchison',
+    ];
+    if (SAFARI_GROUND.some(s => d.includes(s) || o.includes(s))) return ['ground'];
 
     const KNOWN_RAIL = [
       ['nairobi', 'mombasa'],
@@ -1179,6 +1345,7 @@ if (isDestinationSwitch) {
         destination:        leg.destination,
         departureDate:      leg.departureDate,
         returnDate:         leg.returnDate,
+        hotelCheckIn:       leg.checkIn || null,
         nights:             leg.nights,
       };
 
@@ -1190,14 +1357,33 @@ if (isDestinationSwitch) {
         const transportModes = this._resolveInternalTransportModes(leg.origin, leg.destination);
         const destAccess     = await this._resolveDestinationAccess(leg.destination);
 
+        const isGroundOnly = transportModes.includes('ground');
+
         const [flightResult, buses, trains] = await Promise.all([
-          this._searchFlightsWithHubFallback(legParams, 'outbound', destAccess),
+          isGroundOnly
+            ? Promise.resolve({ results: [], connectsVia: null, connectingLegBookable: true })
+            : this._searchFlightsWithHubFallback(legParams, 'outbound', destAccess),
           transportModes.includes('bus')   ? this._searchBusesWithStaticFallback(legParams, 'outbound', destAccess) : Promise.resolve([]),
           transportModes.includes('train') ? this._searchTrain(legParams, 'outbound', destAccess)                   : Promise.resolve([]),
         ]);
 
         outboundFlights = this._dedupeEquivalentFlights(flightResult.results);
-        outboundBuses   = buses;
+        outboundBuses   = isGroundOnly
+          ? [{
+              transportType: 'bus',
+              provider:      'Safari Vehicle',
+              description:   `Land Cruiser / Safari Van — ${leg.origin} to ${leg.destination}`,
+              origin:        leg.origin,
+              destination:   leg.destination,
+              departureTime: null,
+              arrivalTime:   null,
+              price:         18000,
+              currency:      'KES',
+              priceKES:      18000,
+              _groundTransfer: true,
+              _safariVehicle:  true,
+            }]
+          : buses;
         outboundTrains  = trains;
 
         if (routeLearning) {
@@ -1214,7 +1400,7 @@ if (isDestinationSwitch) {
 
       let returnFlights = [];
       if (role === 'arrival') {
-        const departureLeg = classifiedLegs.find(l => l._role === 'departure');
+        const departureLeg = null; // return flight is sold in the departure leg only (no double charge)
 
         if (departureLeg) {
           const returnOrigin      = departureLeg.origin;
@@ -1310,11 +1496,12 @@ if (isDestinationSwitch) {
 
       legResults.push({
         role,
+        /* [carryover-sig] */ origin: leg.origin || null, destination: leg.destination || null, departureDate: leg.departureDate || null, nights: leg.nights == null ? 0 : leg.nights,
         label:     `${leg.origin} → ${leg.destination}`,
         roleLabel: { arrival: '✈️ Outbound + Hotel + Transfers', internal: '🔀 Next Leg', return_stay: '🏨 Return Stay', departure: '✈️ Return Flight' }[role] || role,
         isRevisit,
         packages,
-        text: this._buildLegResponseText(role, leg, packages, isRevisit),
+        text: this._buildLegResponseText(role, leg, packages, isRevisit) + this._legAdvisory(role, leg, primaryTransport),
       });
     }
 
@@ -1373,7 +1560,26 @@ if (isDestinationSwitch) {
     };
   }
 
-  async _buildLegPackages({ role, outboundTransport, returnTransport, hotels, transfers, tripParams, isRevisit }) {
+  // [breakdown-kes] adds a KES breakdown (flights / hotel / transfers) to every leg package
+  async _buildLegPackages(args) {
+    const pkgs = await this._buildLegPackagesRaw(args);
+    for (const p of (pkgs || [])) {
+      try {
+        if (!p || !p.summary) continue;
+        const nights = Number(p.summary.nights) || 0;
+        const money = async (amt, cur) => (Number(amt) > 0 ? Number(await toKES(Number(amt), cur || 'KES')) || 0 : 0);
+        const flightsKES = (p.transport && !p.transport.priceOnRequest ? await money(p.transport.price, p.transport.currency) : 0)
+                         + (p.returnTransport && !p.returnTransport.priceOnRequest ? await money(p.returnTransport.price, p.returnTransport.currency) : 0);
+        const hotelKES = p.hotel ? await money((Number(p.hotel.pricePerNight) || 0) * (nights || 1), p.hotel.currency) : 0;
+        let transfersKES = 0;
+        for (const x of (p.transfers || [])) transfersKES += await money(x.price, x.currency);
+        p.summary.breakdown = { flightsKES: Math.round(flightsKES), hotelKES: Math.round(hotelKES), transfersKES: Math.round(transfersKES) };
+      } catch (e) { console.error('[breakdown] failed', e && e.message); }
+    }
+    return pkgs;
+  }
+
+  async _buildLegPackagesRaw({ role, outboundTransport, returnTransport, hotels, transfers, tripParams, isRevisit }) {
     const hasOutbound = outboundTransport.length > 0;
     const hasReturn   = returnTransport.length   > 0;
     const hasHotels   = hotels.length            > 0;
@@ -1488,6 +1694,19 @@ if (isDestinationSwitch) {
     return built.filter(Boolean);
   }
 
+  // [itinerary-builder] timing advice per leg (early arrival, late departure)
+  _legAdvisory(role, leg, transport) {
+    try {
+      if (!transport || (transport.transportType || 'flight') !== 'flight') return '';
+      const ab = require('./arrivalBuffer');
+      const ea = OrchestrationEngine.EA_BUS_CITIES;
+      const intl = !(ea.has(this._normalizeCity(leg.origin)) && ea.has(this._normalizeCity(leg.destination)));
+      const adv = role === 'arrival' ? ab.hotelCheckInAdvisory({ arrivalISO: transport.arrivalTime, international: intl })
+        : role === 'departure' ? ab.departureAdvisory({ departureISO: transport.departureTime, international: intl }) : null;
+      return adv && adv.message ? '\n\n_⏰ ' + adv.message + '_' : '';
+    } catch (e) { return ''; }
+  }
+
   _buildLegResponseText(role, leg, packages, isRevisit) {
     const origin = this._titleCase(leg.origin || '');
     const dest   = this._titleCase(leg.destination);
@@ -1498,10 +1717,14 @@ if (isDestinationSwitch) {
       case 'arrival':
         return `**Leg 1 — ${origin} → ${dest}** (${depFmt})\n` +
                `Here are ${count} package${count !== 1 ? 's' : ''} including your outbound flight, hotel in ${dest}, and transfers. ` +
-               `Your return flight back to ${origin} is bundled in each package.`;
-      case 'internal':
+               `Your flight home is shown as the final leg.`;
+      case 'internal': {
+        const _safariDests = ['masai mara','maasai mara','amboseli','tsavo','samburu','serengeti','ngorongoro','tarangire','ol pejeta','laikipia'];
+        const _isSafari = _safariDests.some(s => (leg.destination||'').toLowerCase().includes(s));
+        const _transportNote = _isSafari ? 'safari vehicle (land cruiser / van)' : 'transport';
         return `**${origin} → ${dest}** (${depFmt})\n` +
-               `${count} option${count !== 1 ? 's' : ''} for getting to ${dest} — includes transport, hotel, and transfers.`;
+               `${count} option${count !== 1 ? 's' : ''} for getting to ${dest} — includes ${_transportNote}, lodge, and transfers.`;
+      }
       case 'return_stay':
         return isRevisit
           ? `**Back to ${dest}** (${depFmt})\n` +
@@ -1509,9 +1732,13 @@ if (isDestinationSwitch) {
             `I've kept the same hotel from your first stay — reply "different hotel" if you'd prefer other options.`
           : `**${origin} → ${dest}** (${depFmt})\n` +
             `${count} option${count !== 1 ? 's' : ''} including transport and hotel for your stay in ${dest}.`;
-      case 'departure':
+      case 'departure': {
+        const _remoteOrigins = ['nairobi','mombasa','kampala','dar es salaam','kigali','addis ababa','london','dubai','new york','washington','houston'];
+        const _isRemote = !_remoteOrigins.includes((leg.origin || '').toLowerCase());
+        const _connNote = _isRemote ? ` These connect through Nairobi — your transfer to Wilson or JKIA is included.` : '';
         return `**Return flight — ${origin} → ${dest}** (${depFmt})\n` +
-               `${count} flight option${count !== 1 ? 's' : ''} back home. Transfer from your hotel to the airport is included.`;
+               `${count} flight option${count !== 1 ? 's' : ''} back home.${_connNote} Transfer from your hotel to the airport is included.`;
+      }
       default:
         return `${origin} → ${dest}: ${count} option${count !== 1 ? 's' : ''}.`;
     }
@@ -1738,7 +1965,7 @@ if (isDestinationSwitch) {
         cursorDate = bufferCheckOut;
       }
 
-      const checkOut = this._addDaysStr(cursorDate, current.nights);
+      const checkOut = this._addDaysStr(cursorDate, (current.nights ?? current.stayNights ?? 1));
       stops.push({ destination: current.destination, checkIn: cursorDate, checkOut, nights: current.nights, isAirstripDestination: current.isAirstripDestination, intel: current.intel });
       cursorDate = checkOut;
     }
@@ -1803,9 +2030,11 @@ if (isDestinationSwitch) {
   }
 
   _addDaysStr(dateStr, days) {
-    const date = new Date(dateStr);
-    date.setDate(date.getDate() + days);
-    return date.toISOString().split('T')[0];
+    const n = Number(days);
+    const d = new Date(String(dateStr).slice(0, 10) + 'T00:00:00Z');
+    if (!dateStr || Number.isNaN(d.getTime()) || !Number.isFinite(n)) throw new Error('_addDaysStr invalid input: date=' + dateStr + ' days=' + days);
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
   }
 
   _defaultStartDate() {
@@ -1815,6 +2044,7 @@ if (isDestinationSwitch) {
   }
 
   _validateMultiDestinationParams(params) {
+    params.legs = (params.legs || []).map(l => ({ ...l, nights: l.nights ?? l.stayNights }));
     if (!Array.isArray(params.legs) || params.legs.length < 2) throw new Error("Multi-destination trip requires at least 2 legs");
     for (const leg of params.legs) {
       if (!leg.destination) throw new Error("Each leg requires a destination");
@@ -1822,7 +2052,18 @@ if (isDestinationSwitch) {
   }
 
   _buildClarificationResponse({ sessionId, prompt, question, tripParams, intent, conversationHistory, awaitingClarification }) {
-    const taggedParams = { ...tripParams, _awaitingClarification: awaitingClarification, _pendingProductScope: intent?.productScope || null };
+    // VOICE PATCH: say it the way a person would, using what the user already told us
+    try {
+      question = require('./responseVoice').rephraseQuestion(question, {
+        type: awaitingClarification && awaitingClarification.type,
+        dest: tripParams && tripParams.destination, legDest: awaitingClarification && awaitingClarification.destination,
+        prefs: tripParams && tripParams._prefs, prompt, history: conversationHistory, seed: sessionId,
+      });
+    } catch (_) { /* keep the original wording */ }
+    // CLARIFY PATCH: keep what the user asked for ("evening", "cheapest", "direct"...) while we ask our question
+    let _keptPrefs = tripParams && tripParams._prefs;
+    try { const _adv = require('./packageAdvisor'); _keptPrefs = _adv.mergePrefs(_keptPrefs, _adv.parsePreferences(prompt)); } catch (_) {}
+    const taggedParams = { ...tripParams, _awaitingClarification: awaitingClarification, _pendingProductScope: intent?.productScope || null, ...(_keptPrefs && Object.keys(_keptPrefs).length ? { _prefs: _keptPrefs } : {}) };
     return {
       sessionId, text: question, packages: [], needsClarification: true, tripParams: taggedParams, intent,
       conversationHistory: [...conversationHistory, { role: 'user', content: prompt }, { role: 'assistant', content: question, params: taggedParams, packageCount: 0 }].slice(-10),
@@ -1848,12 +2089,7 @@ if (isDestinationSwitch) {
     if (!text) return null;
     const t = text.toLowerCase().trim();
 
-    const isFlexible = /\b(flexible|anytime|any time|open|not sure|don'?t mind|whenever|no preference|up to you|surprise me|no specific|doesn'?t matter|whatever works)\b/i.test(t);
-    if (isFlexible) {
-      const d = new Date();
-      d.setDate(d.getDate() + 14);
-      return { earliestDate: d.toISOString().split('T')[0] };
-    }
+    // Generic "flexible / not sure" answers never become a date. The stage gate (tripStage) handles them first.
 
     const MONTHS = {
       jan:1, january:1, feb:2, february:2, mar:3, march:3,
@@ -1949,7 +2185,13 @@ if (isDestinationSwitch) {
       });
       const freshTripParams = await parsePrompt(prompt, previousParams);
       freshTripParams.agencyId = agencyId;
+      if (previousParams._prefs && !freshTripParams._prefs) freshTripParams._prefs = previousParams._prefs;
       const freshIntent = this._detectIntent(prompt, null);
+      if (previousParams._pendingProductScope && previousParams._pendingProductScope.needsHotel === false &&
+          freshIntent.productScope && freshIntent.productScope.needsHotel &&
+          !/\b(hotels?|stays?|accommodation|packages?|holidays?|trips?)\b/i.test(prompt)) {
+        freshIntent.productScope = previousParams._pendingProductScope;   // SCOPE PATCH
+      }
       return this._continueOrchestration(
         freshTripParams, agencyId, prompt, conversationHistory, sessionId, freshIntent, channel, phone
       );
@@ -1971,9 +2213,20 @@ if (isDestinationSwitch) {
     }
 
     if (marker?.type === 'destination') {
+      // "nairobi to capetown" / "from nairobi to cape town": that's a route, not a place called "Nairobi To Capetown"
+      const _route = /^(?:from\s+)?([a-z][a-z .'-]*?)\s+to\s+([a-z][a-z .'-]*)$/i.exec(answer);
+      if (_route && !/^(go|travel|fly|visit|i'?d|i'?m|i want|i would|want|going|flying)\b/i.test(_route[1].trim())) {
+        const _tp = { ...previousParams };
+        delete _tp._awaitingClarification;
+        _tp.origin = this._titleCase(_route[1].trim());
+        _tp.destination = _route[2].trim();
+        return this._continueOrchestration(_tp, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone);
+      }
+
       if (answer.split(/\s+/).length > 3) {
         const fresh = await parsePrompt(prompt, previousParams);
         fresh.agencyId = agencyId;
+        if (previousParams._prefs && !fresh._prefs) fresh._prefs = previousParams._prefs;
         delete fresh._awaitingClarification;
         if (fresh.destination) {
           return this._continueOrchestration(fresh, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone);
@@ -2117,6 +2370,35 @@ if (isDestinationSwitch) {
     }
     if (intent?.productScope) tripParams._pendingProductScope = intent.productScope;
 
+    // [itinerary-builder] multi-stop prompts: build every date deterministically from stops
+    if (Array.isArray(tripParams.stops) && tripParams.stops.length && intent?.productScope?.needsTransport !== false) {
+      const { buildItinerary } = require('./itineraryBuilder');
+      const _ask = (question, type) => this._buildClarificationResponse({
+        sessionId, prompt, question, tripParams, intent, conversationHistory,
+        awaitingClarification: type ? { type } : null,
+      });
+      if (!tripParams.origin) return _ask('Where will you be flying from?', 'single_origin');
+      if (!tripParams.departureDate) {
+        return _ask(`What date do you leave ${this._titleCase(tripParams.origin)}? A rough date works.`, 'departure_date');
+      }
+      const _plan = buildItinerary({
+        origin: tripParams.origin,
+        finalDestination: tripParams.finalDestination || tripParams.origin,
+        departureDate: tripParams.departureDate,
+        stops: tripParams.stops,
+        arrivalOffsetDays: tripParams.arrivalOffsetDays,
+      });
+      if (!_plan.ok) {
+        logger.warn('Itinerary build failed', { errors: _plan.errors });
+        return _ask('I want to get the stops right. Could you list each place and how many nights at each? For example: "2 nights Nairobi, 5 nights Maasai Mara, 1 night Nairobi".', null);
+      }
+      tripParams = {
+        ...tripParams, trips: _plan.trips, destination: _plan.trips[0].destination, nights: _plan.trips[0].nights,
+        returnDate: _plan.returnDate, isMultiDestination: false, legs: undefined,
+        _itineraryBuilt: true, _itineraryAssumptions: _plan.assumptions,
+      };
+    }
+
     if (!tripParams._channel) tripParams._channel = channel || 'widget';
 
     if (phone && !tripParams._phone) {
@@ -2233,6 +2515,22 @@ if (isDestinationSwitch) {
         });
       }
     }
+
+    // v3.3: guard against phrase-text city names surviving into trips[]
+if (Array.isArray(tripParams.trips) && tripParams.trips.length > 0) {
+  const { isPlausibleCityName } = require('./promptParser');
+  tripParams.trips = tripParams.trips.filter(t => {
+    if (!t.destination || !isPlausibleCityName(t.destination)) {
+      logger.warn('Engine: dropping trip leg with phrase text as destination', { destination: t.destination });
+      return false;
+    }
+    return true;
+  });
+  if (tripParams.trips.length < 2) {
+    logger.warn('Engine: trips[] reduced below 2 after sanitization — clearing');
+    tripParams.trips = null;
+  }
+}
 
     if (Array.isArray(tripParams.trips) && tripParams.trips.length > 1) {
       const classifiedLegs = this._classifyTripLegs(tripParams.trips);
@@ -2800,6 +3098,16 @@ if (isDestinationSwitch) {
 
   // ── NEW HELPER: derive product scope from prompt ──────────────────────────
   _buildProductScope(lower) {
+    // SCOPE PATCH: a specific ask gets exactly that. Mentioning a hotel or a trip/package keeps the full package.
+    {
+      const _hotelWords     = /\b(hotels?|stays?|lodges?|accommodation|resorts?|rooms?|airbnb|put me in|staying at)\b/i.test(lower);
+      const _packageWords   = /\b(packages?|holidays?|vacations?|getaways?|honeymoon|safari|itinerary|everything|all[- ]inclusive|transfers?)\b|(?<!round[- ])(?<!one[- ]way )\btrips?\b/i.test(lower);
+      const _transportWords = /\b(flights?|fly|flying|airfare|air ?tickets?|plane|bus(?:es)?|coach|train|sgr|madaraka)\b/i.test(lower);
+      if (_transportWords && !_hotelWords && !_packageWords) {
+        return { needsTransport: true, needsHotel: false, needsTransfers: false };
+      }
+    }
+    // END SCOPE PATCH
     const hasHotelInPrompt = /\b(hotel|stay|lodge|put me in|staying at)\b/i.test(lower);
     const flightExclusive  = !hasHotelInPrompt &&
       /\bonly\s+(?:a\s+)?flights?\b|\bflights?\s+only\b|\bjust\s+(?:a\s+)?flights?\b/i.test(lower);
@@ -3201,7 +3509,7 @@ if (failed) results.searchFailed = true;
 
   async _searchHotels(tripParams) {
     const results = [];
-    let checkIn = tripParams.departureDate;
+    let checkIn = tripParams.hotelCheckIn || tripParams.departureDate;
     if (!checkIn) {
       const tomorrow = new Date();
       tomorrow.setDate(tomorrow.getDate() + 1);
@@ -3211,7 +3519,7 @@ if (failed) results.searchFailed = true;
 
     try {
       const nights   = tripParams.nights || 1;
-      const checkOut = tripParams.returnDate || this._addDaysStr(checkIn, nights);
+      const checkOut = tripParams.hotelCheckIn ? this._addDaysStr(checkIn, nights) : (tripParams.returnDate || this._addDaysStr(checkIn, nights));
 
       const hotelParams = {
         destination: tripParams.destination,
@@ -3381,7 +3689,7 @@ if (failed) results.searchFailed = true;
       return { ...base, supplier: t.supplier || 'sgr_static', provider: t.serviceName || 'SGR', trainClass: t.trainClass || null, serviceName: t.serviceName || null, stopsNote: t.stopsNote || null, currency: t.currency || 'KES', canBook: t.canBook || false, hubLanding: t.hubLanding || null, policySummary: t.canBook ? 'Bookable via SGR' : 'Not yet bookable through Bodrless — purchase directly via SGR (Madaraka Express) at the station or their booking portal. Price shown is the standard published fare.', baggageSummary: null };
     }
 
-    return { ...base, seats: t.seats || null, airlineCode: t.airlineCode || null, airlineLogo: t.airlineLogo || null, cabinClass: t.cabinClass || null, checkedBags: t.checkedBags || null, carryOn: t.carryOn || null, stops: t.stops ?? null, duration: t.duration || null, currency: t.currency || 'KES', offerId: t.offerId || null, resultId: t.resultId || null, expiresAt: t.expiresAt || null, canBook: t.canBook || false, canHold: t.canHold || false, isReturn: t.isReturn || false, returnLeg: t.returnLeg || null, passengerIds: t.passengerIds || [], originIata: t.originIata || null, destIata: t.destIata || null, isRefundable: t.isRefundable ?? null, refundPenalty: t.refundPenalty ?? null, refundPenaltyCurrency: t.refundPenaltyCurrency ?? null, requiresInstantPayment: t.requiresInstantPayment ?? null, paymentRequiredBy: t.paymentRequiredBy ?? null, baggageSummary: this._formatBaggageSummary(t.checkedBags, t.carryOn), policySummary: this._formatFlightPolicySummary(t.canBook, t.canHold, t.isRefundable, t.refundPenalty, t.refundPenaltyCurrency), hubLanding: t.hubLanding || null };
+    return { ...base, seats: t.seats || null, airlineCode: t.airlineCode || null, airlineLogo: t.airlineLogo || null, cabinClass: t.cabinClass || null, checkedBags: t.checkedBags || null, carryOn: t.carryOn || null, stops: t.stops ?? null, duration: t.duration || null, currency: t.currency || 'KES', offerId: t.offerId || null, resultId: t.resultId || null, expiresAt: t.expiresAt || null, canBook: t.canBook || false, canHold: t.canHold || false, isReturn: t.isReturn || false, returnLeg: t.returnLeg || null, passengerIds: t.passengerIds || [], originIata: t.originIata || null, destIata: t.destIata || null, isRefundable: t.isRefundable ?? null, refundPenalty: t.refundPenalty ?? null, refundPenaltyCurrency: t.refundPenaltyCurrency ?? null, requiresInstantPayment: t.requiresInstantPayment ?? null, paymentRequiredBy: t.paymentRequiredBy ?? null, baggageSummary: this._formatBaggageSummary(t.checkedBags, t.carryOn), policySummary: this._formatFlightPolicySummary(t.canBook, t.canHold, t.isRefundable, t.refundPenalty, t.refundPenaltyCurrency), hubLanding: t.hubLanding || null, ...(t.supplier === 'travelport' ? { catalogOfferingsId: t.catalogOfferingsId || null, catalogOfferingId: t.catalogOfferingId || null, productIds: t.productIds || [], contentSource: t.contentSource || null, flightNumbers: t.flightNumbers || null, via: t.via || [], carriers: t.carriers || [], fareBasis: t.fareBasis || null, brandName: t.brandName || null } : {}) }; // TRAVELPORT-WIRING
   }
 
   _formatBaggageSummary(checkedBags, carryOn) {

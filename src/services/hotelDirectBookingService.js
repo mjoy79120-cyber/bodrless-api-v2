@@ -349,14 +349,14 @@ class HotelDirectBookingService {
           ``,
           `Guest:         ${reservation.guest_name}`,
           `Phone:         ${reservation.guest_phone || 'N/A'}`,
-          `Email:         ${reservation.guest_email || 'N/A'}`,
+          `Email:         ${reservation.guest_email || 'N/A'}${_guestLinesFor(reservation)}`,
           ``,
           `Old dates:     ${reservation.check_in} to ${reservation.check_out}`,
           `New check-in:  ${newCheckIn}`,
           `New check-out: ${newCheckOut}`,
           `Nights:        ${nights}`,
           `New total:     ${currency} ${Number(grossAmount).toLocaleString()}`,
-          specialRequests ? `Special requests: ${specialRequests}` : '',
+          _splitRequests(specialRequests).rest ? `Special requests: ${_splitRequests(specialRequests).rest}` : '',
           ``,
           `Modified by the guest via the chat widget. Please update your records.`,
         ].filter(l => l !== undefined).join('\n'),
@@ -424,7 +424,7 @@ class HotelDirectBookingService {
           ``,
           `Guest:     ${reservation.guest_name}`,
           `Phone:     ${reservation.guest_phone || 'N/A'}`,
-          `Email:     ${reservation.guest_email || 'N/A'}`,
+          `Email:     ${reservation.guest_email || 'N/A'}${_guestLinesFor(reservation)}`,
           ``,
           `Check-in:  ${reservation.check_in}`,
           `Check-out: ${reservation.check_out}`,
@@ -570,7 +570,7 @@ New Reservation — ${reservation.reservation_ref}
 
 Guest:       ${guestName}
 Phone:       ${guestPhone || 'Not provided'}
-Email:       ${guestEmail || 'Not provided'}
+Email:       ${guestEmail || 'Not provided'}${_guestLinesFor(reservation)}
 
 Property:    ${hotel.propertyName || hotel.name || ''}
 Room:        ${hotel.roomType || ''}
@@ -587,7 +587,7 @@ Room total:   ${currency} ${Number(reservation.room_total).toLocaleString()}
 Add-ons:      ${currency} ${Number(reservation.ancillary_total).toLocaleString()}
 TOTAL DUE:    ${currency} ${Number(reservation.gross_amount).toLocaleString()}
 
-${/*guestlines-v1*/(() => { const L = String(reservation.special_requests || '').split('\n').map(l => l.trim()).filter(Boolean); const g = L.filter(l => /^Guest \d+:/.test(l)); const r = L.filter(l => !/^Guest \d+:/.test(l)).join(' '); return (g.length ? g.join('\n') + '\n\n' : '') + 'Special requests: ' + (r || 'None'); })()}
+Special requests: ${_splitRequests(reservation.special_requests).rest || 'None'}
 
     `.trim();
 
@@ -659,7 +659,7 @@ ${ancLines}
 
 Total paid:  ${currency} ${Number(reservation.gross_amount).toLocaleString()}
 
-${(() => { const L = String(reservation.special_requests || '').split('\n').map(l => l.trim()).filter(Boolean); const g = L.filter(l => /^Guest \d+:/.test(l)); const r = L.filter(l => !/^Guest \d+:/.test(l)).join(' '); return (g.length ? g.join('\n') + (r ? '\n\n' : '') : '') + (r ? 'Special requests: ' + r : ''); })()}
+${(() => { const p = _splitRequests(reservation.special_requests); return [...p.guests, p.rest ? 'Special requests: ' + p.rest : ''].filter(Boolean).join('\n'); })()}
 
 Please present this confirmation at check-in.
     `.trim();
@@ -719,4 +719,6 @@ Please present this confirmation at check-in.
 
 module.exports = new HotelDirectBookingService();
 
-
+/*guestlines-v2*/
+/*extras-v1*/ /*zawadi-v1*/ function _splitRequests(sr) { const L = String(sr || '').split('\n').map(l => l.trim()).filter(Boolean); const isX = l => /^(Guest \d+|Extra|Zawadi):/.test(l); return { guests: L.filter(isX), rest: L.filter(l => !isX(l)).join(' ') }; }
+function _guestLinesFor(r) { return _splitRequests(r && r.special_requests).guests.map(g => '\n' + g.replace(/^(Guest \d+|Extra|Zawadi):\s*/, (m, k) => (k + ':').padEnd(13))).join(''); }

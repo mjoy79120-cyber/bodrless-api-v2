@@ -348,8 +348,28 @@ class HotelDirectEngine {
 
       const allProperties = await this._getAllProperties(group.id);
       // ── Manage intent (cancel / modify / lookup) ──────────────────────────
-      const manageResult = await _detectManageIntent(prompt, conversationHistory, group);
-      if (manageResult) return manageResult;
+      /*followup-v1*/
+      let _mPrompt = prompt;
+      const _lastBot = [...conversationHistory].reverse().find(h => h.role === 'assistant');
+      const _isId = /[^\s@]+@[^\s@]+\.[^\s@]+/.test(prompt) || /\+?\d[\d\s-]{7,}\d/.test(prompt);
+      if (_lastBot && /share the phone number or email you booked with/i.test(_lastBot.content || '') && _isId) {
+        const prevUser = conversationHistory.filter(h => h.role === 'user').map(h => h.content).join(' ');
+        _mPrompt = prevUser + ' ' + prompt;
+      }
+      /*dbg-follow*/ console.log('[DBG] prompt=', JSON.stringify(prompt), '| histLen=', conversationHistory.length, '| lastBot=', JSON.stringify(((_lastBot||{}).content||'').slice(0,60)), '| isId=', _isId, '| combined=', JSON.stringify(_mPrompt));
+      const manageResult = await _detectManageIntent(_mPrompt, conversationHistory, group);
+      console.log('[DBG] manageResult=', manageResult ? (manageResult.needsClarification ? 'clarify' : 'answer') : 'null');
+      /*followup-v2*/
+      if (manageResult) {
+        if (manageResult.needsClarification) {
+          manageResult.conversationHistory = [
+            ...conversationHistory,
+            { role: 'user', content: prompt },
+            { role: 'assistant', content: manageResult.text },
+          ];
+        }
+        return manageResult;
+      }
 
       // ── Guest memory ────────────────────────────────────────────────
       const guestPhone  = previousParams?.guestPhone || context.guestPhone || null;
@@ -386,14 +406,14 @@ class HotelDirectEngine {
           model:           'openai/gpt-oss-120b', 
           response_format: { type: 'json_object' },
           max_tokens:      700,
-          temperature:     0.2,
+          temperature:     0.4,
           messages: [{ role: 'system', content: systemPrompt }, ...messages],
         });
         groqResult = JSON.parse(response.choices[0]?.message?.content || '{}');
       } catch (err) {
         logger.error('[HOTEL DIRECT] Groq parse failed', { error: err.message });
         return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
-          "I didn't quite catch that. Could you tell me which property you'd like and your preferred dates?", [], {}, prompt);
+          "Forgive me, I did not quite catch that. Which property would you like to stay at, and on which dates?", [], {}, prompt);
       }
 
       const { intent, replyText, searchParams, managementParams, clarifyQuestion } = groqResult;
@@ -624,14 +644,14 @@ class HotelDirectEngine {
 
         const altProperty = allProperties.find(p => p.id !== property.id);
         const nearestNote = nearestDate
-          ? ` The next availability I can see is from ${nearestDate} — want me to check that?`
+          ? ` The next availability I can see begins on ${nearestDate}. Shall I look at those dates for you?`
           : '';
         const altNote = altProperty && !nearestDate
-          ? ` Alternatively, ${altProperty.name} may have rooms — want me to check?`
+          ? ` May I suggest ${altProperty.name}? I would be glad to check availability there.`
           : '';
 
         return this._buildResponse(sessionId, tripParams, conversationHistory,
-          `${replyText ? replyText + ' ' : ''}It looks like ${property.name} is fully booked for those dates.${nearestNote}${altNote}`,
+          `${replyText ? replyText + ' ' : ''}I am so sorry, ${property.name} is fully booked on those dates.${nearestNote}${altNote}`,
           []);
       }
 
@@ -651,7 +671,7 @@ class HotelDirectEngine {
           const planNote = foundLabels.length === 1
             ? `on ${foundLabels[0]}`
             : `on ${foundLabels.slice(0,-1).join(', ')} and ${foundLabels[foundLabels.length-1]}`;
-          text = `Here's what we have at ${property.name} — ${nights} night${nights!==1?'s':''} for ${adults} guest${adults!==1?'s':''}, ${planNote}:`;
+          text = `Here is what is available at ${property.name} for ${nights} night${nights!==1?'s':''} and ${adults} guest${adults!==1?'s':''}, ${planNote}. Take your time, and tell me which room appeals to you:`;
         } else if ([...mealPlansFound].includes(mealPlan)) {
           text = `Here are the ${requestedLabel} options at ${property.name}:`;
         } else {
@@ -681,7 +701,7 @@ class HotelDirectEngine {
     } catch (err) {
       logger.error('[HOTEL DIRECT] Engine failure', { error: err.message, stack: err.stack });
       return this._buildResponse(sessionId, {}, conversationHistory,
-        "I had a moment of trouble there. Could you tell me which property and dates you're looking for?", []);
+        "My apologies, something did not go as it should on my side. Could you tell me which property and dates you have in mind?", []);
     }
   }
 
@@ -853,7 +873,7 @@ class HotelDirectEngine {
         });
 
         return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
-          `Your booking ${reservation.reservation_ref} has been cancelled. No charges apply — you're fully refunded. Is there anything else I can help with?`,
+          `Your booking ${reservation.reservation_ref} has been cancelled, and a confirmation is on its way to you. We would be delighted to welcome you another time. Is there anything else I can help with?`,
           [], { isManagement: true, action: 'cancelled', reservationRef: reservation.reservation_ref }, prompt);
       }
 
@@ -915,7 +935,7 @@ class HotelDirectEngine {
         });
 
         return this._buildResponse(sessionId, previousParams || {}, conversationHistory,
-          `Done — your booking ${reservation.reservation_ref} has been moved to ${newCheckIn} → ${resolvedCheckOut}. No fee applies. Your voucher will be updated shortly.`,
+          `Your booking ${reservation.reservation_ref} now begins on ${newCheckIn} and ends on ${resolvedCheckOut}. The hotel will confirm any rate conditions that apply, and your voucher link will now show the new dates.`,
           [], { isManagement: true, action: 'modified', reservationRef: reservation.reservation_ref }, prompt);
       }
 
@@ -1616,17 +1636,18 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
   const _refMatches = _userText.match(/\bHTL-\d{8,}\b/gi);
   const ref     = _refMatches ? _refMatches[_refMatches.length - 1].toUpperCase() : null;
   const promptNoRef = prompt.replace(/\b[A-Z]{3,4}-[A-Z0-9]{4,}\b/gi, '');
-  const phone   = (allText.match(/(?:(?:\+?254|0)[17]\d{8})/) || [])[0]?.replace(/[\s\-]/g,'') || null;
-  const email   = (promptNoRef.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/) || [])[0] || null;
+  let phone   = (allText.match(/(?:(?:\+?254|0)[17]\d{8})/) || [])[0]?.replace(/[\s\-]/g,'') || null;
+  let email   = (promptNoRef.match(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/) || [])[0] || null;
 
+  { const _idH = _extractIdentity(prompt, conversationHistory); if (!phone) phone = _idH.phone; if (!email) email = _idH.email; }
   console.log('[ManageIntent]', { ref, phone: phone ? '***' : null, email: email ? '***' : null, isCancelIntent, isModifyIntent, isLookupIntent });
 
   // ── LOOKUP ─────────────────────────────────────────────────────────────────
   if ((isLookupIntent || isVerificationReply) && !isCancelIntent && !isModifyIntent) {
     if (!ref && !phone && !email)
-      return clarify("Sure — could you share your booking reference or the phone number or email you used when you booked?");
+      return clarify("Of course. Could you share your booking reference, along with the phone number or email you used when you booked?");
     if (!ref)
-      return clarify("I need your booking reference to look that up — it was in your confirmation email and looks like HTL-XXXXXXXX.");
+      return clarify("I would be glad to find it for you. Could you share your booking reference? It was in your confirmation email and looks like HTL-XXXXXXXX.");
 
     const { data: res } = await supabase
       .from('hotel_reservations')
@@ -1634,14 +1655,14 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
       .eq('reservation_ref', ref).eq('group_id', hotelGroup.id).single();
 
     if (!res)
-      return clarify(`I couldn't find a reservation with reference ${ref}. Please double-check the reference, or give me the phone or email you booked with.`);
+      return clarify(`I am sorry, I could not find a reservation under ${ref}. Could you check the reference once more, or share the phone number or email you booked with?`);
 
     const phoneOk = phone && res.guest_phone?.replace(/\D/g,'').endsWith(phone.replace(/\D/g,'').slice(-9));
     const emailOk = email && res.guest_email?.toLowerCase() === email.toLowerCase();
     if (!phone && !email)
-      return clarify("For your security, please also share the phone number or email you booked with, and I'll bring up the booking.");
+      return clarify("For your security, may I please ask you to share the phone number or email you booked with? Then I will gladly bring up your booking.");
     if (!phoneOk && !emailOk)
-      return clarify("I found that reference but the phone or email doesn't match our records. Could you double-check?");
+      return clarify("I found that reference, but the phone number or email does not match what we have on file. Could you try again with the details you used when booking?");
 
     const cur = res.currency || 'KES';
     const statusLabel =
@@ -1650,12 +1671,12 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
       res.status === 'paid'      ? '✅ Confirmed & Paid' : res.status;
 
     return {
-      text: ["Here's your reservation:", '',
+      text: ["Of course, here are your reservation details:", '',
         `📋 ${res.reservation_ref}`, `👤 ${res.guest_name}`,
         `🏨 Check-in:  ${res.check_in}`, `🏁 Check-out: ${res.check_out}`,
         `🌙 ${res.nights} nights`, `💰 ${cur} ${Number(res.gross_amount).toLocaleString()}`,
         `Status: ${statusLabel}`, '',
-        res.status !== 'cancelled' ? 'Would you like to modify the dates or cancel?' : '',
+        res.status !== 'cancelled' ? 'Would you like me to change your dates, or would you prefer to cancel? I am happy to help with either.' : '',
       ].filter(l => l !== undefined).join('\n'),
       needsClarification: false, packages: [], conversationHistory,
     };
@@ -1711,9 +1732,9 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
     }
 
     return {
-      text: [`✅ Done — reservation ${ref} has been cancelled.`, '',
+      text: [`Your reservation ${ref} has been cancelled.`, '',
         'A confirmation email is on its way to you.',
-        'If you paid in advance, please contact the hotel directly about your refund.',
+        'If you paid in advance, the hotel team will be glad to help with your refund. We hope to welcome you again soon.',
       ].join('\n'),
       needsClarification: false, packages: [], conversationHistory,
     };
@@ -1726,11 +1747,11 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
     if (!ref)
       return clarify("To change your dates I need your booking reference — it looks like HTL-XXXXXXXX and was in your confirmation email." + POLICY_NOTE);
     if (!phone && !email)
-      return clarify(`To modify ${ref}, I also need your phone number or email to verify it's you.` + POLICY_NOTE);
+      return clarify(`To change ${ref}, what new check-in and check-out dates would you like? I also need the phone number or email you booked with, to verify it's you.` + POLICY_NOTE);
 
     const isoDates = prompt.match(/\d{4}-\d{2}-\d{2}/g);
     if (!isoDates || isoDates.length < 2)
-      return clarify(`Got it — what are the new check-in and check-out dates for ${ref}? Please use YYYY-MM-DD format, e.g. 2027-01-15 to 2027-01-18.`);
+      return clarify(`Got it — what are the new check-in and check-out dates for ${ref}?`);
 
     const hotelDirectBookingService = require('../services/hotelDirectBookingService');
     const result = await hotelDirectBookingService.modifyReservation({
@@ -1747,7 +1768,7 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
 
     const cur = result.currency || 'KES';
     return {
-      text: ['✅ Done — your reservation has been updated:', '',
+      text: ['Your reservation has been updated:', '',
         `📋 ${ref}`, `🏨 New check-in:  ${result.newCheckIn}`,
         `🏁 New check-out: ${result.newCheckOut}`, `🌙 ${result.nights} nights`,
         `💰 New total: ${cur} ${Number(result.newTotal).toLocaleString()}`, '',
@@ -1762,3 +1783,5 @@ async function _detectManageIntent(prompt, conversationHistory, hotelGroup) {
 module.exports = new HotelDirectEngine();
 
 
+
+// flow-v1-engine

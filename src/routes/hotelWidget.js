@@ -476,6 +476,23 @@ function initHotelWidget(){
 
   // Input area
   var inputArea = document.createElement('div'); inputArea.id = 'bd-hotel-input-area';
+  var bdZawadi = ''; var bdZawadiNoted = false; /*zawadi-v2*/
+  var zbar = document.createElement('div'); zbar.id = 'bd-zawadi-bar';
+  zbar.style.cssText = 'padding:6px 12px;border-top:1px solid var(--bd-border);background:var(--bd-warm-white);font-size:11.5px;color:var(--bd-muted);display:flex;gap:8px;align-items:center;flex-wrap:wrap;';
+  var zbtn = document.createElement('button'); zbtn.type = 'button'; zbtn.style.cssText = 'background:none;border:none;padding:0;cursor:pointer;font:inherit;color:var(--bd-navy);text-decoration:underline;';
+  var zin = document.createElement('input'); zin.type = 'text'; zin.maxLength = 30; zin.placeholder = 'Zawadi number'; zin.setAttribute('aria-label', 'Sarova Zawadi number');
+  zin.style.cssText = 'display:none;flex:1;min-width:120px;padding:5px 10px;border:1.5px solid var(--bd-border);border-radius:14px;font:inherit;color:var(--bd-navy);background:#fff;';
+  var zsave = document.createElement('button'); zsave.type = 'button'; zsave.innerText = 'Save';
+  zsave.style.cssText = 'display:none;background:var(--bd-navy);color:#fff;border:none;border-radius:14px;padding:5px 12px;cursor:pointer;font:inherit;font-weight:600;';
+  function zRefresh(editing) {
+    if (editing) { zbtn.style.display = 'none'; zin.style.display = 'block'; zsave.style.display = 'inline-block'; zin.value = bdZawadi; zin.focus(); return; }
+    zin.style.display = 'none'; zsave.style.display = 'none'; zbtn.style.display = 'inline';
+    zbtn.innerText = bdZawadi ? ('Zawadi member: ' + bdZawadi + ' (change)') : 'Zawadi member? Add your number';
+  }
+  zbtn.addEventListener('click', function(){ zRefresh(true); });
+  zsave.addEventListener('click', function(){ bdZawadi = zin.value.trim().slice(0, 30); bdZawadiNoted = false; zRefresh(false); });
+  zin.addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); zsave.click(); } });
+  zbar.appendChild(zbtn); zbar.appendChild(zin); zbar.appendChild(zsave); zRefresh(false);
   var input = document.createElement('input'); input.id = 'bd-hotel-input';
   input.placeholder = 'Ask about availability, dates, upgrades\u2026';
   input.type = 'text'; input.setAttribute('autocomplete','off');
@@ -490,7 +507,7 @@ function initHotelWidget(){
   chat.appendChild(hdr);
   chat.appendChild(msgs);
   chat.appendChild(talkBar);
-  chat.appendChild(inputArea);
+  chat.appendChild(zbar); chat.appendChild(inputArea);
   chat.appendChild(powered);
   root.appendChild(chat);
 
@@ -808,7 +825,8 @@ function initHotelWidget(){
   }
 
   // ── Upsells + guest form ─────────────────────────────────────────────────
-  function loadUpsellsThenForm(p, currency, total, cardEl){
+  var bdChosenExtras = []; /*extras-v1*/
+  function loadUpsellsThenForm(p, currency, total, cardEl){ bdChosenExtras = [];
     fetch(apiBase+'/api/hotel/upsells',{
       method:'POST',
       headers:{'Content-Type':'application/json','x-hotel-key':groupSlug},
@@ -836,7 +854,7 @@ function initHotelWidget(){
           ua.onclick = function(){
             if(ua.classList.contains('added')){ return; }
             ua.classList.add('added'); ua.innerText = '\u2713 Added';
-            selectedUpsells.push(u);
+            selectedUpsells.push(u); bdChosenExtras.push(u);
             total += u.priceBasis==='per_person'
               ? u.price*(previousParams&&previousParams.adults||1)
               : u.priceBasis==='per_night' ? u.price*(p.hotel.nights||1) : u.price;
@@ -865,6 +883,10 @@ function initHotelWidget(){
     var ni = document.createElement('input'); ni.className = 'bd-input'; ni.placeholder = 'Full name'; ni.type = 'text'; form.appendChild(ni);
     var pi = document.createElement('input'); pi.className = 'bd-input'; pi.placeholder = 'Phone number'; pi.type = 'tel'; form.appendChild(pi);
     var ei = document.createElement('input'); ei.className = 'bd-input'; ei.placeholder = 'Email \u2014 voucher will be sent here'; ei.type = 'email'; form.appendChild(ei);
+    var _n = Math.max(1, parseInt((previousParams && (previousParams.adults || previousParams.guests)) || 1, 10) || 1);
+    var extraIns = [];
+    for (var _i = 2; _i <= _n; _i++) { var gi = document.createElement('input'); gi.className = 'bd-input'; gi.placeholder = 'Guest ' + _i + ' full name'; gi.type = 'text'; form.appendChild(gi); extraIns.push(gi); }
+    var zi = document.createElement('input'); zi.className = 'bd-input'; zi.placeholder = 'Sarova Zawadi number (optional)'; zi.type = 'text'; zi.maxLength = 30; zi.value = bdZawadi || ''; form.appendChild(zi); /*zawadi-v1*/
     var ri = document.createElement('textarea'); ri.className = 'bd-input bd-textarea'; ri.placeholder = 'Special requests (optional)'; form.appendChild(ri);
 
     var err = document.createElement('div'); err.className = 'bd-err'; form.appendChild(err);
@@ -876,6 +898,7 @@ function initHotelWidget(){
       var name = ni.value.trim(), phone = pi.value.trim();
       if(!name){ err.innerText = 'Please enter your name.'; err.style.display='block'; return; }
       if(!phone){ err.innerText = 'Please enter your phone number.'; err.style.display='block'; return; }
+      for (var _k = 0; _k < extraIns.length; _k++) { if(!extraIns[_k].value.trim()){ err.innerText = 'Please enter the name of guest ' + (_k + 2) + '.'; err.style.display='block'; return; } }
       cb.innerText = 'Processing\u2026'; cb.disabled = true;
       fetch(apiBase+'/api/hotel/reserve',{
         method:'POST',
@@ -884,7 +907,7 @@ function initHotelWidget(){
           groupSlug:groupSlug, pkg:p,
           guestName:ni.value.trim(), guestPhone:pi.value.trim(),
           guestEmail:ei.value.trim()||null,
-          specialRequests:ri.value.trim()||null,
+          specialRequests:/*guestlabel-v1*/(function(){ var g = extraIns.map(function(x){ return x.value.trim(); }).filter(Boolean); var s = ri.value.trim(); var lines = g.map(function(n, i){ return 'Guest ' + (i + 2) + ': ' + n; }); var zn = zi.value.trim().slice(0, 30); if (zn) lines.push('Zawadi: ' + zn); bdChosenExtras.forEach(function(u){ var bs = u.priceBasis==='per_person' ? '/person' : u.priceBasis==='per_night' ? '/night' : ''; lines.push('Extra: ' + u.name + ' (' + (u.currency||currency) + ' ' + Math.round(u.price).toLocaleString() + bs + ')'); }); if (s) lines.push(s); return lines.length ? lines.join(String.fromCharCode(10)) : null; })(),
           channel:'widget',
         }),
       })
@@ -895,7 +918,7 @@ function initHotelWidget(){
           err.style.display='block'; cb.innerText='Confirm reservation'; cb.disabled=false; return;
         }
         form.remove();
-        var vm = addMsg('Reservation '+res.data.reservationRef+' confirmed. '+fmtPrice(total,currency)+' due at check-in. Your voucher has been sent to your email.','bot');
+        var vm = addMsg('Reservation '+res.data.reservationRef+' confirmed. '+fmtPrice(total,currency)+' due at check-in.'+(bdChosenExtras.length?' Extras are requests the hotel will confirm.':'')+' Your voucher has been sent to your email.','bot');
         if(res.data.voucherUrl){ var va=document.createElement('a'); va.href=res.data.voucherUrl; va.target='_blank'; va.innerText='View your voucher \u2192'; va.style.cssText='display:block;margin-top:8px;font-weight:600;color:#A8824A;'; vm.appendChild(va); }
       })
       .catch(function(){
@@ -905,6 +928,7 @@ function initHotelWidget(){
     };
     form.appendChild(cb);
     msgs.appendChild(form); msgs.scrollTop = msgs.scrollHeight;
+    setTimeout(function(){ try { form.scrollIntoView({behavior:'smooth', block:'start'}); ni.focus({preventScroll:true}); } catch(e){} }, 150);
   }
 
   // ── Send ──────────────────────────────────────────────────────────────────
@@ -926,6 +950,7 @@ function initHotelWidget(){
     }
 
     addMsg(text,'user'); input.value=''; showTyping();
+    if (bdZawadi) { previousParams = Object.assign({}, previousParams || {}, { loyalty: { programme: 'zawadi', number: bdZawadi } }); }
 
     fetch(apiBase+'/api/hotel/orchestrate',{
       method:'POST',
@@ -949,6 +974,7 @@ function initHotelWidget(){
       }
       addMsg(data.text||"Here's what we have available:",'bot');
       pkgs.forEach(function(p,i){ addRoomCard(p, i); });
+      if (bdZawadi && !bdZawadiNoted) { bdZawadiNoted = true; addMsg('Zawadi number noted. The hotel will confirm any member benefits.', 'bot'); }
       msgs.scrollTop = msgs.scrollHeight;
 
       // ── Save wish automatically ────────────────────────────────────────
@@ -1134,3 +1160,4 @@ else { initHotelWidget(); }
 });
 
 module.exports = router;
+// flow-v1-widget

@@ -2305,6 +2305,47 @@ if (isDestinationSwitch) {
       return this._continueOrchestration(tripParams, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone);
     }
 
+    if (marker?.type === 'stopover_nights') {
+      const tripParams = { ...previousParams };
+      delete tripParams._awaitingClarification;
+
+      const isSameDay = /\b(day\s*trip|just\s+(?:a\s+)?day|day\s+visit|transit|no\s+nights?)\b/i.test(answer);
+      const nightsMatch = answer.match(/(\d+)\s*nights?/) || answer.match(/^(\d+)$/);
+      const resolvedNights = isSameDay ? 0 : (nightsMatch ? parseInt(nightsMatch[1], 10) : null);
+
+      if (resolvedNights === null) {
+        return this._buildClarificationResponse({
+          sessionId, prompt,
+          question: `Sorry, I didn't catch that — how many nights in ${this._titleCase(marker.destination)}? Or say "day trip" if it's a same-day visit.`,
+          tripParams: { ...previousParams },
+          intent: neutralIntent,
+          conversationHistory,
+          awaitingClarification: marker,
+        });
+      }
+
+      // Patch the resolved nights into the matching trip leg.
+      // nights > 0 → classifier re-classifies as 'internal' next pass,
+      // triggering hotel + flight search for that city.
+      if (Array.isArray(tripParams.trips)) {
+        tripParams.trips = tripParams.trips.map(t =>
+          this._normalizeCity(t.destination) === this._normalizeCity(marker.destination)
+            ? { ...t, nights: resolvedNights }
+            : t
+        );
+      }
+
+      logger.info('Engine: stopover nights resolved', {
+        destination: marker.destination,
+        resolvedNights,
+        isSameDay,
+      });
+
+      return this._continueOrchestration(
+        tripParams, agencyId, prompt, conversationHistory, sessionId, neutralIntent, channel, phone
+      );
+    }
+
     const cleanedAnswer  = answer.replace(/^(i'?ll be |i'?m |coming |departing |leaving )?(coming |departing |leaving )?from\s+/i, '').replace(/^(it'?s|i'?m|i am)\s+/i, '').trim();
     if (marker?.type === 'single_origin' || marker?.type === 'overall_origin') {
       const dx = parseDateExpression(answer);
