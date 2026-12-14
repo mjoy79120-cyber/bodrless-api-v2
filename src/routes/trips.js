@@ -25,6 +25,7 @@ const router = express.Router();
 const stripPrivate = tp => { if (!tp) return tp; const { _lastFlightPackages, _lastPackages, ...rest } = tp; return rest; };
 const Joi = require('joi');
 const approvalGate = require('../services/approvalGate');
+const tripRemixFlow = require('../services/tripRemixFlow');
 const orchestrationEngine = require('../orchestration/engine');
 const bookingService = require('../services/bookingService');
 const whatsappService = require('../services/whatsapp');
@@ -54,6 +55,8 @@ router.post('/orchestrate', async (req, res) => {
     previousParams: Joi.object().allow(null).optional(),
     visitorId: Joi.string().optional().allow(null, ''),
     travelerName: Joi.string().allow(null, '').optional(),
+    // Trip screenshot, shrunk by the widget to stay under the default body limit
+    image: Joi.string().max(95000).pattern(/^data:image\/(jpeg|png|webp);base64,/).optional(),
   });
 
   const { error, value } = schema.validate(req.body);
@@ -66,6 +69,24 @@ router.post('/orchestrate', async (req, res) => {
     const resolvedAgencyId = value.agencyId || 'epic-travels';
 
     logger.info('Orchestration started', { agencyId: resolvedAgencyId, prompt: value.prompt });
+
+    // Trip Remix: answers itself, or swaps in a search for the option picked
+    if (value.channelType === 'widget') {
+      try {
+        const { data: remixAgency } = await supabase
+          .from('agencies')
+          .select('id, integration_type, approval_mode')
+          .eq('id', resolvedAgencyId)
+          .maybeSingle();
+        const remix = await tripRemixFlow.handleWidget({
+          agencyRow: remixAgency || { id: resolvedAgencyId, integration_type: 'custom', approval_mode: 'auto' },
+          body: value,
+        });
+        if (remix) return res.json({ success: true, ...remix });
+      } catch (err) {
+        logger.error('TripRemix widget failed', { error: err.message });
+      }
+    }
 
     const result = await orchestrationEngine.orchestrate(
       value.prompt,
@@ -132,6 +153,7 @@ router.post('/orchestrate', async (req, res) => {
       conversationHistory: result?.conversationHistory || [],
       intent:              result?.intent || null,
       needsClarification:  result?.needsClarification || false,
+      remixNote:           value.remixNote,
     });
 
   } catch (err) {

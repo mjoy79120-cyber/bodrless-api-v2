@@ -414,6 +414,49 @@ function initWidget() {
   input.placeholder = isHotelMode ? 'How can I help you plan your stay?' : 'Where would you like to go?';
   var sendBtn = document.createElement('button'); sendBtn.id = 'bodrless-send'; sendBtn.innerHTML = '&#10148;';
   inputArea.appendChild(input); inputArea.appendChild(sendBtn);
+  // Trip Remix: upload a screenshot or flyer of a trip
+  var _pendingImage = null;
+  if (!isHotelMode) {
+    var photoInput = document.createElement('input'); photoInput.type = 'file'; photoInput.accept = 'image/*'; photoInput.style.display = 'none';
+    var photoBtn = document.createElement('button'); photoBtn.type = 'button'; photoBtn.innerText = '📷';
+    photoBtn.title = 'Upload a trip you saw';
+    photoBtn.style.cssText = 'background:none;border:none;cursor:pointer;font-size:20px;padding:0 4px;';
+    photoBtn.onclick = function () { photoInput.click(); };
+    photoInput.onchange = function () {
+      var file = photoInput.files[0]; photoInput.value = '';
+      if (!file) return;
+      _shrinkImage(file, function (data) {
+        if (!data) { addMsg('I could not read that image. Please try another one.', 'bot'); return; }
+        _pendingImage = data; _awaitingName = false;
+        var preview = document.createElement('img'); preview.src = data; preview.alt = 'Your uploaded trip';
+        preview.style.cssText = 'max-width:60%;max-height:180px;border-radius:14px;margin-left:auto;flex-shrink:0;';
+        messages.appendChild(preview); messages.scrollTop = messages.scrollHeight;
+        input.value = 'Find me a cheaper version of this trip'; send();
+      });
+    };
+    inputArea.insertBefore(photoBtn, input); inputArea.appendChild(photoInput);
+  }
+  function _shrinkImage(file, done) {
+    var img = new Image(), url = URL.createObjectURL(file);
+    img.onerror = function () { URL.revokeObjectURL(url); done(null); };
+    img.onload = function () {
+      var out = '', size = 1280, quality = 0.8;
+      for (var i = 0; i < 8; i++) {
+        var scale = Math.min(1, size / Math.max(img.width, img.height));
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale); canvas.height = Math.round(img.height * scale);
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        out = canvas.toDataURL('image/jpeg', quality);
+        if (out.length <= 90000) break;
+        size = Math.round(size * 0.85); quality = Math.max(0.5, quality - 0.05);
+      }
+      URL.revokeObjectURL(url);
+      done(out.length <= 90000 ? out : null);
+    };
+    img.src = url;
+  }
   chatDiv.appendChild(header); chatDiv.appendChild(messages); chatDiv.appendChild(inputArea); chatDiv.appendChild(poweredBy);
   root.appendChild(chatDiv);
   if (embedTarget) {
@@ -1830,7 +1873,8 @@ function initWidget() {
       : {'Content-Type':'application/json','x-api-key':  agencyKey};
     var body = isHotelMode
   ? JSON.stringify(Object.assign({prompt:text,groupSlug:agencyKey,sessionId:sessionId,conversationHistory:conversationHistory,previousParams:previousParams,visitorId:conversationId||null}, guestName ? {guestName:guestName} : {}))
-  : JSON.stringify({prompt:text,agencyId:agencyKey,channelType:'widget',visitorId:visitorToken,sessionId:sessionId,conversationHistory:conversationHistory,previousParams:previousParams,travelerName:guestName||null});
+  : JSON.stringify({prompt:text,agencyId:agencyKey,channelType:'widget',visitorId:visitorToken,sessionId:sessionId,conversationHistory:_pendingImage?[]:conversationHistory,previousParams:_pendingImage?null:previousParams,travelerName:guestName||null,image:_pendingImage||undefined});
+    _pendingImage = null;
 
     fetch(endpoint,{method:'POST',headers:hdrs,body:body})
     .then(function(r){ return r.json(); })
@@ -1912,6 +1956,7 @@ if (data.held) {
         if(actionableLegs.length>0){
           var _prevFlow=legFlow; legFlow={_v:3,active:true,startedAt:new Date().toISOString(),tripParams:data.tripParams||previousParams,legs:data.tripResults,currentLegIndex:0,selections:{},runningTotalKES:0,_hotelMemory:{}}; try{_carryOverSelections(_prevFlow,legFlow);}catch(ce){console.error('[BODRLESS] carryover failed',ce);} if(Object.keys(legFlow.selections).length>=legFlow.legs.length){setTimeout(function(){try{_showTripSummary();}catch(se){}},450);}
           persistState();_syncItineraryToServer();_renderLegFlow();scrollToEl(botMsg);
+          if (data.remixNote) { addMsg(data.remixNote, 'bot'); transcript.push({type:'bot',text:data.remixNote}); }
         }
         return;
       }
@@ -1939,6 +1984,7 @@ if (data.held) {
       var botMsg3=addMsgTyped(rm3,'bot');transcript.push({type:'bot',text:rm3});
       renderResults(pkgs.slice(0,4),data.tripParams||previousParams,botMsg3);
       transcript.push({type:'packages',packages:pkgs.slice(0,4)});
+      if (data.remixNote) { addMsg(data.remixNote, 'bot'); transcript.push({type:'bot',text:data.remixNote}); }
       scrollToEl(botMsg3);persistState();
 
       if (visitorToken && !_waLinkOffered && pkgs && pkgs.length > 0) {
@@ -2261,6 +2307,13 @@ if (data.held) {
 
   function renderResults(shown, tp, afterEl) {
     if (!shown || !shown.length) return;
+    // Trip Remix estimates are shown as text: there is nothing bookable behind them
+    shown.filter(function (p) { return p.isEstimate; }).forEach(function (p) {
+      var s = p.summary;
+      addMsg([s.route, s.currency + ' ' + Number(s.totalPrice).toLocaleString() + ' total', s.priceCaveat].join('\\n'), 'bot');
+    });
+    shown = shown.filter(function (p) { return !p.isEstimate; });
+    if (!shown.length) return;
     var base = afterEl && afterEl.dataset && afterEl.dataset.typeMs ? Number(afterEl.dataset.typeMs) : 0;
     var head = _tripHeader(tp, shown); if (head) { head.style.animationDelay = base + "ms"; messages.appendChild(head); }
     var shell = _buildMapShell(shown, tp); if (shell) { shell.style.animationDelay = (base + 80) + "ms"; messages.appendChild(shell); }

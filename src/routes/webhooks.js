@@ -32,6 +32,7 @@
  */
 
 const express = require('express');
+const axios = require('axios');
 const router = express.Router();
 const supabase = require('../utils/supabase');
 const approvalGate = require('../services/approvalGate');
@@ -44,6 +45,7 @@ const whatsappChangeFlow = require('../services/whatsappChangeFlow');
 const packageCache = require('../services/packageCache');
 const conversationMemory = require('../services/conversationMemoryService');
 const disruptionFlow = require('../services/disruptionFlow');
+const tripRemixFlow = require('../services/tripRemixFlow');
 const { handleAudioMessage } = require('../services/audioHandler');
 const { logger } = require('../utils/logger');
 const conversation = createConversation({ engine: orchestrationEngine, logger });
@@ -302,6 +304,38 @@ router.post('/whatsapp', async (req, res) => {
       return;
     }
 
+    // ── TRIP REMIX: screenshot or flyer ────────────────────
+    if (message.type === 'image' && process.env.TRIP_REMIX_ENABLED === 'true'
+      && !(await whatsappBookingFlow.hasActiveSession(userKey))) {
+      try {
+        const agencyId = await _resolveAgency(phoneNumberId);
+        const details = await tripRemixFlow.readImage(await _downloadImage(message.image.id));
+        if (details) {
+          const send = (msg) => whatsappService.sendText(phoneNumberId, recipient, msg);
+          const remixAgency = await _getAgencyRow(agencyId);
+          const handled = await tripRemixFlow.handle({
+            userKey, agencyId, send, fromImage: true,
+            show: _showRemix({ phoneNumberId, recipient, userKey }),
+            prompt: `${message.image.caption || ''}\nTrip seen:\n${details}`,
+            gate: tripRemixFlow.needsApproval(remixAgency)
+              ? (result, prompt) => approvalGate.check({
+                agencyRow: remixAgency, result, userKey, channel: 'whatsapp', phone: recipient, send, prompt,
+              })
+              : undefined,
+          });
+          if (handled?.buildPrompt) {
+            await send("Pulling live options for your trip...");
+            await _buildRemix({ phoneNumberId, recipient, userKey, agencyId, phone, contact: null,
+              agencyRow: remixAgency, prompt: handled.buildPrompt });
+            if (handled.note) await send(handled.note);
+          }
+          if (handled) return;
+        }
+      } catch (err) {
+        logger.error('TripRemix: image failed', { userKey, error: err.message });
+      }
+    }
+
         // ── NON-TEXT MESSAGES ──────────────────────────────────
     if (message.type !== 'text') {
       await whatsappService.sendText(phoneNumberId, recipient,
@@ -466,6 +500,7 @@ router.post('/whatsapp', async (req, res) => {
       await conversationMemory.clearConversation(userKey, agencyId);
       await conversationMemory.clearLegFlow(userKey, agencyId);
       await whatsappBookingFlow.clearSession(userKey);
+      tripRemixFlow.clear(userKey, agencyId);
       await whatsappService.sendText(phoneNumberId, recipient,
         "All cleared! Send me a destination whenever you're ready ✈️"
       );
@@ -485,6 +520,32 @@ router.post('/whatsapp', async (req, res) => {
         );
       }
       return;
+    }
+
+    // ── TRIP REMIX ("I saw this trip, make it cheaper") ────
+    // Skipped mid-booking. No agent approval unless TRIP_REMIX_APPROVAL=true.
+    if (!hasBookingSession) {
+      const remixAgency = await _getAgencyRow(agencyId);
+      if (remixAgency) {
+        const send = (msg) => whatsappService.sendText(phoneNumberId, recipient, msg);
+        const remixed = await tripRemixFlow.handle({
+          userKey, agencyId, prompt, send,
+          show: _showRemix({ phoneNumberId, recipient, userKey }),
+          gate: tripRemixFlow.needsApproval(remixAgency)
+            ? (result, fullPrompt) => approvalGate.check({
+              agencyRow: remixAgency, result, userKey, channel: 'whatsapp',
+              phone: recipient, send, prompt: fullPrompt,
+            })
+            : undefined,
+        });
+        if (remixed?.buildPrompt) {
+          await send("Pulling live options for that one...");
+          await _buildRemix({ phoneNumberId, recipient, userKey, agencyId, phone, contact,
+            agencyRow: remixAgency, prompt: remixed.buildPrompt });
+          if (remixed.note) await send(remixed.note);
+        }
+        if (remixed) return;
+      }
     }
 
     // ── ACTIVE BOOKING SESSION ─────────────────────────────
@@ -532,6 +593,13 @@ router.post('/whatsapp', async (req, res) => {
         const idx = parseInt(selectionMatch[1], 10) - 1;
         const selectedPackage = cached.packages[idx];
         if (selectedPackage) {
+          // Remix estimates have no real fare or room behind them
+          if (selectedPackage.isEstimate) {
+            await whatsappService.sendText(phoneNumberId, recipient,
+              "That one is an estimate, so I can't book it directly. Send me the route and dates and I'll search live prices."
+            );
+            return;
+          }
           // ── REC: log package_viewed feedback ──────────────
           recLog(_logFeedback, supabase, {
             sessionId:   cached.previousParams?.sessionId || userKey,
@@ -878,6 +946,40 @@ router.post('/whatsapp', async (req, res) => {
     logger.error('WhatsApp webhook error', { error: error.message, stack: error.stack });
   }
 });
+
+// ── Trip Remix helpers ────────────────────────────────────
+async function _downloadImage(mediaId) {
+  const headers = { Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}` };
+  const meta = await axios.get(`https://graph.facebook.com/v21.0/${mediaId}`, { headers, timeout: 10000 });
+  const file = await axios.get(meta.data.url, {
+    headers, timeout: 20000, responseType: 'arraybuffer', maxContentLength: 3 * 1024 * 1024,
+  });
+  return `data:${meta.data.mime_type};base64,${Buffer.from(file.data).toString('base64')}`;
+}
+
+// Package cards for a one-city remix; saved so "1" books it like any search result
+function _showRemix({ phoneNumberId, recipient, userKey }) {
+  return async ({ packages, tripParams, text, note }) => {
+    await whatsappService.sendText(phoneNumberId, recipient, text);
+    await whatsappService.sendPackages(phoneNumberId, recipient, packages);
+    await packageCache.save(userKey, packages, tripParams);
+    if (note) await whatsappService.sendText(phoneNumberId, recipient, note);
+  };
+}
+
+async function _buildRemix({ phoneNumberId, recipient, userKey, agencyId, phone, contact, agencyRow, prompt }) {
+  const result = await conversation.orchestrate(prompt, agencyId, {
+    conversationHistory: [], previousParams: null, channel: 'whatsapp',
+    phone: phone || userKey, sessionKey: userKey, userName: contact?.name || null,
+  });
+  await conversationMemory.saveTurn(userKey, agencyId, {
+    userMessage: prompt, engineResponse: result.text, tripParams: result.tripParams,
+    packages: result.packages || [], sessionId: result.sessionId,
+  });
+  const args = { phoneNumberId, recipient, userKey, result };
+  if (tripRemixFlow.needsApproval(agencyRow)) await _sendGated({ ...args, agencyId, prompt });
+  else await _sendOrchestrationResult(args);
+}
 
 // ─────────────────────────────────────────────
 // SEND ORCHESTRATION RESULT
@@ -1378,4 +1480,4 @@ function _titleCase(str) {
   return String(str).replace(/\b\w/g, c => c.toUpperCase());
 }
 
-module.exports = router;
+module.exports = router;

@@ -98,6 +98,8 @@ function hasWindow(text) {
 }
 
 function isYearOnly(t) {
+  // A year that comes with a month or a date ("6 February 2027") is a real window
+  if (monthMentioned(t) != null || WINDOW_RE.test(t)) return false;
   const next = new Date().getFullYear() + 1;
   return new RegExp(String.raw`\bnext\s+year\b|\b${next}\b`).test(t);
 }
@@ -136,7 +138,7 @@ function classify(prompt, previousParams = null) {
   }
 
   // 2. They named a window ("March", "next Friday"): the normal flow can handle it.
-  // But only exit early if they are NOT also dreaming or undecided — "next year, not sure when" must reach check 4.
+  // But only exit early if they are NOT also dreaming or undecided ï¿½ "next year, not sure when" must reach check 4.
   if (windowGiven && !DREAMING.some(p => p.test(t)) && !UNDECIDED_WHEN.some(p => p.test(t)) && !isYearOnly(t)) return none;
 
   // 3. We just asked "when?" and they said "not sure / flexible / whenever".
