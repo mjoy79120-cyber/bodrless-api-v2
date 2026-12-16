@@ -80,7 +80,8 @@ class InsightsEngine {
   async _replaceInsightsOfType(type, insights) {
     // Clear existing rows of this type, then insert fresh ones —
     // current-state snapshot, not an accumulating log.
-    await supabase.from('insights').delete().eq('type', type);
+    const { error: delErr } = await supabase.from('insights').delete().eq('type', type);
+    if (delErr) throw delErr;
 
     if (insights.length === 0) return;
 
