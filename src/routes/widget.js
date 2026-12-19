@@ -2302,7 +2302,40 @@ if (data.held) {
       b.onclick = function () { input.value = txt; send(); };
       wrap.appendChild(b);
     });
+    if (!isHotelMode && sessionId) {
+      var sb = document.createElement("button"); sb.type = "button"; sb.innerText = "Share with a friend";
+      sb.style.animationDelay = (700 + 4 * 70) + "ms";
+      sb.onclick = function () { _shareTrip(sb); };
+      wrap.appendChild(sb);
+    }
     messages.appendChild(wrap);
+  }
+
+  // Asks the server for a share link. The server builds the snapshot from its own
+  // cache of what this session was shown, so nothing here can be forged.
+  function _shareTrip(btn) {
+    if (btn.disabled) return;
+    var label = btn.innerText;
+    btn.disabled = true; btn.innerText = "Creating link...";
+    function done() { btn.disabled = false; btn.innerText = label; }
+    fetch(apiBase + '/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': agencyKey },
+      body: JSON.stringify({ sessionId: sessionId, agencyId: agencyKey })
+    })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      done();
+      if (!d || !d.success || !d.url) { addMsg((d && d.error) || "I could not create a share link just now. Please try again.", 'bot'); return; }
+      var text = 'Take a look at these trip options and tell me which one you like:';
+      if (navigator.share) { navigator.share({ title: 'Trip options', text: text, url: d.url }).catch(function () {}); return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(d.url).then(
+          function () { addMsg('Link copied. Send it to anyone and they will see these same options: ' + d.url, 'bot'); },
+          function () { addMsg('Send this link to anyone: ' + d.url, 'bot'); });
+      } else { addMsg('Send this link to anyone: ' + d.url, 'bot'); }
+    })
+    .catch(function () { done(); addMsg("I could not create a share link just now. Please try again.", 'bot'); });
   }
 
   function renderResults(shown, tp, afterEl) {

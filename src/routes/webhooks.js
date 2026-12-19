@@ -46,6 +46,7 @@ const packageCache = require('../services/packageCache');
 const conversationMemory = require('../services/conversationMemoryService');
 const disruptionFlow = require('../services/disruptionFlow');
 const tripRemixFlow = require('../services/tripRemixFlow');
+const shareService = require('../services/shareService');
 const { handleAudioMessage } = require('../services/audioHandler');
 const { logger } = require('../utils/logger');
 const conversation = createConversation({ engine: orchestrationEngine, logger });
@@ -478,6 +479,9 @@ router.post('/whatsapp', async (req, res) => {
         return;
       }
     }
+
+    // ── SHARE A TRIP / FRIEND OPENS A SHARED TRIP ──────────
+    if (await _handleShare({ phoneNumberId, recipient, userKey, agencyId, prompt })) return;
 
     // ── POST-BOOKING CANCEL FLOW ───────────────────────────
     const handledByCancel = await whatsappCancelFlow.handleMessage({
@@ -1480,4 +1484,54 @@ function _titleCase(str) {
   return String(str).replace(/\b\w/g, c => c.toUpperCase());
 }
 
-module.exports = router;
+// ─────────────────────────────────────────────
+// SHARE A TRIP
+//   "share"      -> a link the traveler can forward; the friend sees the same options
+//   "TRIP-<code>" -> a friend who arrives from a shared link's WhatsApp button
+// Returns true when the message was handled.
+// ─────────────────────────────────────────────
+const SHARE_CMD  = /^(share|share (this|these|it|the trip|the options)|share (this |these |the )?(trip|options)( with (a |my )?(friend|partner|family))?|send (this|these|it|the options) to (a |my )?(friend|partner|wife|husband|family))[.!\s]*$/i;
+const SHARE_CODE = /\bTRIP-([A-Za-z0-9_-]{16,64})\b/;
+
+async function _handleShare({ phoneNumberId, recipient, userKey, agencyId, prompt }) {
+  const text = String(prompt || '').trim();
+  if (!text) return false;
+
+  try {
+    const code = text.length <= 80 ? SHARE_CODE.exec(text) : null;
+    if (code) {
+      const view = await shareService.getPublicShare(code[1]);
+      if (!view) {
+        await whatsappService.sendText(phoneNumberId, recipient,
+          "That trip link has expired. Ask your friend to share it again, or tell me where you'd like to go ✈️");
+        return true;
+      }
+      await whatsappService.sendText(phoneNumberId, recipient,
+        shareService.formatSummary(view, `${shareService.publicBase()}/s/${code[1]}`));
+      return true;
+    }
+
+    if (!SHARE_CMD.test(text)) return false;
+    if (await whatsappBookingFlow.hasActiveSession(userKey)) return false;
+
+    const result = await shareService.createShare({
+      cacheKey: userKey, agencyId, channel: 'whatsapp', notifyTo: recipient,
+    });
+    if (!result.ok) {
+      await whatsappService.sendText(phoneNumberId, recipient,
+        result.code === 'NO_RECENT_SEARCH'
+          ? "Let's find some options first. Tell me where you'd like to go, then say \"share\" and I'll make a link you can send."
+          : "I couldn't make a share link just now. Please try again in a moment.");
+      return true;
+    }
+    await whatsappService.sendText(phoneNumberId, recipient,
+      `Here's a link you can forward to anyone:\n${result.url}\n\n` +
+      `They'll see these same options and can tell me which one they like. I'll message you when they do. The link works for 7 days.`);
+    return true;
+  } catch (err) {
+    logger.error('Webhook: share handler failed', { userKey, error: err.message });
+    return false;
+  }
+}
+
+module.exports = router;

@@ -24,6 +24,8 @@ const express = require('express');
 const router = express.Router();
 const stripPrivate = tp => { if (!tp) return tp; const { _lastFlightPackages, _lastPackages, ...rest } = tp; return rest; };
 const Joi = require('joi');
+const crypto = require('crypto');
+const packageCache = require('../services/packageCache');
 const approvalGate = require('../services/approvalGate');
 const tripRemixFlow = require('../services/tripRemixFlow');
 const orchestrationEngine = require('../orchestration/engine');
@@ -40,6 +42,19 @@ const MOCK_PHONE_NUMBER_ID = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
 // frontend code (e.g. the landing page playground), so booking must be
 // blocked at the route level regardless of what the client sends.
 const DEMO_ONLY_AGENCY_IDS = new Set(['bodrless-demo']);
+
+// /book-confirm-payment and /book-cancel were built for manual testing ("webhook
+// later"). They take only a bookingRef, and the agency key is public in widget code,
+// so in live mode they must not be reachable. They stay open while IntaSend is on
+// TEST credentials, or if you explicitly set ALLOW_MANUAL_PAYMENT_ROUTES=true.
+// Real confirmation must come from the IntaSend webhook (routes/intasend.js).
+function requireManualPaymentRoutes(req, res, next) {
+  const allowed = process.env.INTASEND_USE_TEST_CREDENTIALS === 'true'
+    || process.env.ALLOW_MANUAL_PAYMENT_ROUTES === 'true';
+  if (allowed) return next();
+  logger.warn('Blocked manual payment route in live mode', { path: req.path });
+  return res.status(403).json({ success: false, error: 'Not available' });
+}
 
 // ─────────────────────────────────────────────
 // ORCHESTRATE
@@ -104,6 +119,15 @@ router.post('/orchestrate', async (req, res) => {
     const sessionKey = value.sessionId
       || result?.sessionId
       || `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    // Server-side copy of what the widget was shown, used by /api/share.
+    if (value.channelType === 'widget' && packages.length > 0) {
+      packageCache.save(
+        `widget:${resolvedAgencyId}:${sessionKey}`,
+        packages,
+        stripPrivate(result?.tripParams) || null
+      ).catch(() => {});
+    }
 
     _saveSearch({
       agencyId: resolvedAgencyId,
@@ -210,7 +234,7 @@ router.post('/book-init', async (req, res) => {
     });
   }
 
-  const bookingRef = `BDR-${Date.now()}`;
+  const bookingRef = `BDR-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`; // random suffix: refs must not be guessable
   const agencyId   = value.agencyId || 'epic-travels';
 
   logger.info('Booking init', { bookingRef, agencyId });
@@ -265,7 +289,7 @@ router.post('/book-pay', async (req, res) => {
 // ─────────────────────────────────────────────
 // BOOK — STEP 3: CONFIRM PAYMENT (manual for now, webhook later)
 // ─────────────────────────────────────────────
-router.post('/book-confirm-payment', async (req, res) => {
+router.post('/book-confirm-payment', requireManualPaymentRoutes, async (req, res) => {
   const schema = Joi.object({ bookingRef: Joi.string().required() });
   const { error, value } = schema.validate(req.body);
   if (error) {
@@ -287,7 +311,7 @@ router.post('/book-confirm-payment', async (req, res) => {
 // ─────────────────────────────────────────────
 // BOOK — PAYMENT FAILED / CANCELLED
 // ─────────────────────────────────────────────
-router.post('/book-cancel', async (req, res) => {
+router.post('/book-cancel', requireManualPaymentRoutes, async (req, res) => {
   const schema = Joi.object({ bookingRef: Joi.string().required() });
   const { error, value } = schema.validate(req.body);
   if (error) {

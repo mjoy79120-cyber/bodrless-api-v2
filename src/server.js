@@ -33,6 +33,7 @@ const hotelAdminRouter = require('./routes/hotelAdmin');
 const widgetChatRoutes = require('./routes/widgetChat');
 const agentRoutes      = require('./routes/agentRequests');
 const agentChat = require('./routes/agentChat');
+const shareRoutes = require('./routes/share');
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -102,6 +103,8 @@ const { voucherRoute } = require('./routes/hotelVoucher');
 app.get('/voucher/:ref', voucherRoute(require('./utils/supabase')));
 app.use('/api/agencies', agencyRoutes);
 app.use('/admin',        adminRoutes);
+app.use('/api/share', shareRoutes.apiRouter);
+app.use('/s',         shareRoutes.pageRouter);
 
 const { authenticateAgency } = require('./middleware/auth');
 app.use('/api/trips',      authenticateAgency, tripRoutes);
