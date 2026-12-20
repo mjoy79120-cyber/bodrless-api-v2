@@ -86,6 +86,17 @@ function toPublicTrip(tripParams) {
   return out;
 }
 
+// Agency landing page for a share link. Only https URLs the agency owns (agencies.site_url);
+// the share token is added as ?bdl_trip= so the widget on that page can pick the trip up.
+function safeSiteUrl(raw, token) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'https:') return null;
+    u.searchParams.set('bdl_trip', token);
+    return u.toString();
+  } catch (_) { return null; }
+}
+
 // ── Create ─────────────────────────────────────────────────────
 async function createShare({ cacheKey, agencyId, channel, notifyTo = null }) {
   const cached = await packageCache.get(cacheKey);
@@ -135,7 +146,7 @@ async function getPublicShare(token) {
   if (!row) return null;
 
   const { data: agency } = await supabase
-    .from('agencies').select('name').eq('id', row.agency_id).maybeSingle();
+    .from('agencies').select('name, site_url').eq('id', row.agency_id).maybeSingle();
 
   const votes = Array.isArray(row.votes) ? row.votes : [];
   const counts = {};
@@ -143,6 +154,7 @@ async function getPublicShare(token) {
 
   return {
     agencyName: agency?.name || 'Your travel agency',
+    siteUrl:    safeSiteUrl(agency?.site_url, token),
     trip:       row.snapshot?.trip || {},
     packages:   row.snapshot?.packages || [],
     sharedAt:   row.snapshot?.sharedAt || null,

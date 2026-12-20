@@ -183,6 +183,7 @@ ${firstImg ? `<meta property="og:image" content="${esc(firstImg)}">` : ''}
   button{border:0;background:#114b43;color:#fff;padding:12px 18px;border-radius:10px;font-size:15px;cursor:pointer;width:100%}
   button:disabled{opacity:.6;cursor:default} .form{background:#fff;border-radius:14px;padding:16px 18px}
   input,textarea{width:100%;padding:10px;border:1px solid #d8d4cc;border-radius:8px;font:inherit;margin-top:8px}
+  .site{display:block;text-align:center;background:#114b43;color:#fff;text-decoration:none;padding:12px 18px;border-radius:10px;font-weight:600;margin-bottom:10px}
   .wa{display:block;text-align:center;background:#25d366;color:#fff;text-decoration:none;padding:12px 18px;border-radius:10px;font-weight:600}
   #msg{margin:10px 0 0;font-weight:600;color:#114b43} footer{max-width:760px;margin:auto;padding:0 20px 40px;color:#889;font-size:12px}
 </style></head>
@@ -200,6 +201,7 @@ ${cards}
   <textarea id="comment" rows="2" maxlength="200" placeholder="Anything to change? Dates, budget, beachfront…"></textarea>
   <p id="msg" role="status"></p>
 </section>
+${view.siteUrl ? `<a class="site" href="${esc(view.siteUrl)}">Continue with ${agency}</a>` : ''}
 ${waLink ? `<a class="wa" href="${esc(waLink)}">Chat about this trip on WhatsApp</a>` : ''}
 </main>
 <footer>Booking powered by Bodrless</footer>

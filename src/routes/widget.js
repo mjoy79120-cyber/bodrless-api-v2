@@ -2473,6 +2473,36 @@ if (data.held) {
   sendBtn.onclick = send;
   input.addEventListener('keypress', function(e){ if (e.key === 'Enter') send(); });
   if (embedTarget && !welcomeShown) { welcomeShown = true; _initView(); }
+  // ── Shared-trip landing: page opened with ?bdl_trip=TOKEN ──
+  try {
+    var _bt = new URLSearchParams(window.location.search).get('bdl_trip');
+    var _btDone = false; try { _btDone = sessionStorage.getItem('bdl_trip_done') === _bt; } catch (e) {}
+    if (_bt && !_btDone && !isHotelMode && /^[A-Za-z0-9_-]{16,64}$/.test(_bt)) {
+      fetch(apiBase + '/api/share/' + encodeURIComponent(_bt))
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          if (!d || !d.success) return;
+          var t = d.trip || {};
+          var bits = [];
+          if (t.destination) bits.push('a trip to ' + t.destination);
+          if (t.origin) bits.push('from ' + t.origin);
+          if (t.nights) bits.push('for ' + t.nights + ' nights');
+          var pax = t.passengers || t.adults;
+          if (pax) bits.push('for ' + pax + (Number(pax) === 1 ? ' person' : ' people'));
+          var when = t.startDate || t.departureDate || t.checkIn;
+          if (when) bits.push('starting ' + when);
+          if (!t.destination) return;
+          try { sessionStorage.setItem('bdl_trip_done', _bt); } catch (e) {}
+          setTimeout(function () {
+            if (!embedTarget && typeof triggerBtn !== 'undefined' && triggerBtn.style.display !== 'none') triggerBtn.onclick();
+            addMsg('A friend shared a trip with you. Let me pull up fresh prices for it.', 'bot');
+            input.value = 'Plan ' + bits.join(' ');
+            send();
+          }, 600);
+        })
+        .catch(function () {});
+    }
+  } catch (e) {}
   console.log('[BODRLESS] Widget loaded — key:' + agencyKey + ' mode:' + (isHotelMode ? 'hotel_direct' : 'agency'));
 }
 if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', initWidget); } else { initWidget(); }
