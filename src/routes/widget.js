@@ -2327,6 +2327,7 @@ if (data.held) {
     .then(function (d) {
       done();
       if (!d || !d.success || !d.url) { addMsg((d && d.error) || "I could not create a share link just now. Please try again.", 'bot'); return; }
+      _watchShare(d.token);
       var text = 'Take a look at these trip options and tell me which one you like:';
       if (navigator.share) { navigator.share({ title: 'Trip options', text: text, url: d.url }).catch(function () {}); return; }
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -2338,6 +2339,65 @@ if (data.held) {
     .catch(function () { done(); addMsg("I could not create a share link just now. Please try again.", 'bot'); });
   }
 
+  // ── Watch a shared link for friends' votes ──
+  var _lastShown = [];
+  var _shareTimer = null;
+  var SHARE_KEY = 'bdl_share_' + agencyKey;
+  function _readShare() { try { return JSON.parse(localStorage.getItem(SHARE_KEY) || 'null'); } catch (e) { return null; } }
+  function _writeShare(o) { try { if (o) localStorage.setItem(SHARE_KEY, JSON.stringify(o)); else localStorage.removeItem(SHARE_KEY); } catch (e) {} }
+  function _stopSharePoll() { if (_shareTimer) { clearInterval(_shareTimer); _shareTimer = null; } }
+  function _startSharePoll() {
+    if (_shareTimer) return;
+    _checkShare();
+    _shareTimer = setInterval(_checkShare, 30000);
+  }
+  function _watchShare(token) {
+    if (!token) return;
+    _writeShare({ token: token, seen: 0, at: Date.now() });
+    _startSharePoll();
+  }
+  function _checkShare() {
+    var w = _readShare();
+    if (!w || !w.token || Date.now() - w.at > 7 * 86400000) { _writeShare(null); _stopSharePoll(); return; }
+    if (document.hidden) return;
+    fetch(apiBase + '/api/share/' + encodeURIComponent(w.token))
+      .then(function (r) { if (r.status === 404) { _writeShare(null); _stopSharePoll(); return null; } return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !d.success) return;
+        var votes = d.votes || [];
+        var seen = w.seen || 0;
+        if (votes.length <= seen) return;
+        w.seen = votes.length; _writeShare(w);
+        votes.slice(seen).forEach(function (v) { _showVote(v, d.packages || []); });
+      })
+      .catch(function () {});
+  }
+  function _pkgTitle(p) {
+    return String((p && (p.title || p.name || (p.hotel && p.hotel.name) || (p.summary && p.summary.route))) || '').slice(0, 60);
+  }
+  function _showVote(v, pubPkgs) {
+    var pub = null;
+    for (var i = 0; i < pubPkgs.length; i++) { if (pubPkgs[i].index === v.choice) pub = pubPkgs[i]; }
+    var title = pub && pub.title ? pub.title : ('option ' + (Number(v.choice) + 1));
+    var who = v.name || 'Someone you shared this with';
+    addMsg(who + ' likes ' + title + '.' + (v.comment ? ' They said: ' + v.comment : ''), 'bot');
+    var local = _lastShown[v.choice];
+    if (local && pub && _pkgTitle(local) !== String(pub.title || '').slice(0, 60)) local = null;
+    var row = document.createElement('div'); row.className = 'et-quick';
+    if (local) {
+      var b1 = document.createElement('button'); b1.type = 'button'; b1.innerText = 'Book this one';
+      b1.onclick = function () { row.remove(); selectedPkgHold = { package: local, savedAt: Date.now() }; persistState(); showNameFormStandalone(local, null); };
+      row.appendChild(b1);
+    }
+    if (v.comment) {
+      var b2 = document.createElement('button'); b2.type = 'button'; b2.innerText = 'Use their note';
+      b2.onclick = function () { row.remove(); input.value = v.comment; input.focus(); };
+      row.appendChild(b2);
+    }
+    if (row.childNodes.length) messages.appendChild(row);
+    messages.scrollTop = messages.scrollHeight;
+  }
+
   function renderResults(shown, tp, afterEl) {
     if (!shown || !shown.length) return;
     // Trip Remix estimates are shown as text: there is nothing bookable behind them
@@ -2347,6 +2407,7 @@ if (data.held) {
     });
     shown = shown.filter(function (p) { return !p.isEstimate; });
     if (!shown.length) return;
+    _lastShown = shown;
     var base = afterEl && afterEl.dataset && afterEl.dataset.typeMs ? Number(afterEl.dataset.typeMs) : 0;
     var head = _tripHeader(tp, shown); if (head) { head.style.animationDelay = base + "ms"; messages.appendChild(head); }
     var shell = _buildMapShell(shown, tp); if (shell) { shell.style.animationDelay = (base + 80) + "ms"; messages.appendChild(shell); }
@@ -2503,6 +2564,7 @@ if (data.held) {
         .catch(function () {});
     }
   } catch (e) {}
+  if (!isHotelMode && _readShare()) _startSharePoll();
   console.log('[BODRLESS] Widget loaded — key:' + agencyKey + ' mode:' + (isHotelMode ? 'hotel_direct' : 'agency'));
 }
 if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', initWidget); } else { initWidget(); }
